@@ -24,6 +24,7 @@ set(TIC80CORE_SRC
     ${TIC80CORE_DIR}/tic.c
     ${TIC80CORE_DIR}/cart.c
     ${TIC80CORE_DIR}/tools.c
+    ${TIC80CORE_DIR}/fontmap.c
     ${TIC80CORE_DIR}/zip.c
     ${TIC80CORE_DIR}/tilesheet.c
     ${TIC80CORE_DIR}/script.c
@@ -60,6 +61,7 @@ target_include_directories(tic80core
         ${THIRDPARTY_DIR}/fennel
         ${THIRDPARTY_DIR}/yuescript
         ${POCKETPY_DIR}/src
+        ${CMAKE_CURRENT_BINARY_DIR}
     PUBLIC
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/src)

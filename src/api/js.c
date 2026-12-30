@@ -25,6 +25,8 @@
 #include "tools.h"
 
 #include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <quickjs.h>
 
@@ -84,50 +86,90 @@ static bool isArray(JSContext* ctx, JSValueConst val)
     return result;
 }
 
-static void js_dump_obj(JSContext* ctx, FILE* f, JSValueConst val)
+static void js_report_error(JSContext* ctx, JSValueConst exception_val)
 {
-    (void)f;
-    const char* str;
-
     tic_core* core = getCore(ctx);
+    JSValue stack_val = JS_UNDEFINED;
+    const char* message = JS_ToCString(ctx, exception_val);
+    const char* stack = NULL;
 
-    str = JS_ToCString(ctx, val);
-    if(str)
+    if(JS_IsError(exception_val))
     {
-        core->data->error(core->data->data, str);
-        JS_FreeCString(ctx, str);
+        stack_val = JS_GetPropertyStr(ctx, exception_val, "stack");
+        if(!JS_IsUndefined(stack_val))
+            stack = JS_ToCString(ctx, stack_val);
+    }
+
+    if(message)
+    {
+        char* text = NULL;
+
+        if(stack)
+        {
+            size_t size = strlen(message) + strlen(stack) + sizeof "\n";
+            text = malloc(size);
+
+            if(text)
+                snprintf(text, size, "%s\n%s", message, stack);
+        }
+
+        core->data->error(core->data->data, text ? text : message);
+        free(text);
     }
     else
-    {
         core->data->error(core->data->data, "[exception]\n");
-    }
-}
 
-static void js_std_dump_error1(JSContext* ctx, JSValueConst exception_val)
-{
-    JSValue val;
-    bool is_error;
-
-    is_error = JS_IsError(exception_val);
-    js_dump_obj(ctx, stdout, exception_val);
-    if(is_error)
-    {
-        val = JS_GetPropertyStr(ctx, exception_val, "stack");
-        if(!JS_IsUndefined(val))
-        {
-            js_dump_obj(ctx, stdout, val);
-        }
-        JS_FreeValue(ctx, val);
-    }
+    JS_FreeCString(ctx, stack);
+    JS_FreeCString(ctx, message);
+    JS_FreeValue(ctx, stack_val);
 }
 
 static void js_std_dump_error(JSContext* ctx)
 {
-    JSValue exception_val;
+    JSValue exception_val = JS_GetException(ctx);
 
-    exception_val = JS_GetException(ctx);
-    js_std_dump_error1(ctx, exception_val);
+    js_report_error(ctx, exception_val);
     JS_FreeValue(ctx, exception_val);
+}
+
+// A QuickJS stack line is "    at TIC (index.js:8:9)"; the cart's global eval
+// file is "index.js", while an eval snippet runs as "<eval>".
+static s32 jsErrorLine(tic_mem* memory, const char* text)
+{
+    (void)memory;
+
+    for(const char* line = text; *line;)
+    {
+        const char* end = strchr(line, '\n');
+        if(!end)
+            end = line + strlen(line);
+
+        const char* ptr = line;
+        while(ptr < end && isspace((u8)*ptr))
+            ptr++;
+
+        if(end - ptr > 3 && memcmp(ptr, "at ", 3) == 0)
+        {
+            static const char File[] = "index.js:";
+            const char* file = strstr(ptr, File);
+
+            if(file && file < end)
+            {
+                const char* num = file + sizeof File - 1;
+                s32 value = 0;
+
+                while(num < end && isdigit((u8)*num))
+                    value = value * 10 + (*num++ - '0');
+
+                if(num > file + sizeof File - 1 && (num >= end || *num == ':' || *num == ')'))
+                    return value;
+            }
+        }
+
+        line = *end ? end + 1 : end;
+    }
+
+    return 0;
 }
 
 static void closeJavascript(tic_mem* tic)
@@ -144,10 +186,15 @@ static void closeJavascript(tic_mem* tic)
     }
 }
 
+static JSValue throwError(JSContext* ctx, const char* message);
+
 static JSValue js_print(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc == 0)
+        return JS_UNDEFINED;
+
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
@@ -159,7 +206,9 @@ static JSValue js_print(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
     s32 scale = getInteger2(ctx, argv[5], 1);
     bool alt = JS_ToBool(ctx, argv[6]);
 
-    s32 size = core->api.print(tic, text ? text : "nil", x, y, (u8)(color), fixed, scale, alt);
+    const char* source = text ? text : "nil";
+
+    s32 size = core->api.print(tic, source, x, y, (u8)(color), fixed, scale, alt);
 
     JS_FreeCString(ctx, text);
 
@@ -182,8 +231,11 @@ static JSValue js_cls(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
 
 static JSValue js_pix(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 2)
+        return throwError(ctx, "invalid parameters, pix(x y [color])");
+
     s32 x = getInteger2(ctx, argv[0], 0);
     s32 y = getInteger2(ctx, argv[1], 0);
 
@@ -205,8 +257,11 @@ static JSValue js_pix(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
 
 static JSValue js_line(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 5)
+        return throwError(ctx, "invalid parameters, line(x0 y0 x1 y1 color)");
+
     float x0 = getNumber(ctx, argv[0]);
     float y0 = getNumber(ctx, argv[1]);
     float x1 = getNumber(ctx, argv[2]);
@@ -216,15 +271,18 @@ static JSValue js_line(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.line(tic, x0, y0, x1, y1, (u8)(color));
+    core->api.line(tic, x0, y0, x1, y1, (u32)(color));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_rect(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 5)
+        return throwError(ctx, "invalid parameters, rect(x y w h color)");
+
     s32 x = getInteger2(ctx, argv[0], 0);
     s32 y = getInteger2(ctx, argv[1], 0);
     s32 w = getInteger2(ctx, argv[2], 0);
@@ -233,15 +291,18 @@ static JSValue js_rect(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
-    core->api.rect(tic, x, y, w, h, (u8)(color));
+    core->api.rect(tic, x, y, w, h, (u32)(color));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_rectb(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 5)
+        return throwError(ctx, "invalid parameters, rectb(x y w h color)");
+
     s32 x = getInteger2(ctx, argv[0], 0);
     s32 y = getInteger2(ctx, argv[1], 0);
     s32 w = getInteger2(ctx, argv[2], 0);
@@ -250,7 +311,7 @@ static JSValue js_rectb(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
 
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
-    core->api.rectb(tic, x, y, w, h, (u8)(color));
+    core->api.rectb(tic, x, y, w, h, (u32)(color));
 
     return JS_UNDEFINED;
 }
@@ -268,7 +329,7 @@ static JSValue js_rrect(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
 
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
-    core->api.rrect(tic, x, y, w, h, (u8)color, radius, exponent);
+    core->api.rrect(tic, x, y, w, h, (u32)color, radius, exponent);
 
     return JS_UNDEFINED;
 }
@@ -286,14 +347,13 @@ static JSValue js_rrectb(JSContext* ctx, JSValueConst this_val, s32 argc, JSValu
 
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
-    core->api.rrectb(tic, x, y, w, h, (u8)color, radius, exponent);
+    core->api.rrectb(tic, x, y, w, h, (u32)color, radius, exponent);
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_spr(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
     static u8 colors[TIC_PALETTE_SIZE];
     s32 count = 0;
@@ -302,20 +362,23 @@ static JSValue js_spr(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
     s32 x = getInteger2(ctx, argv[1], 0);
     s32 y = getInteger2(ctx, argv[2], 0);
 
-    if(isArray(ctx, argv[3]))
+    if(argc >= 4)
     {
-        for(s32 i = 0; i < TIC_PALETTE_SIZE; i++)
+        if(isArray(ctx, argv[3]))
         {
-            JSValue val = JS_GetPropertyUint32(ctx, argv[3], i);
-            colors[i] = (u8)(getInteger2(ctx, val, -1));
-            JS_FreeValue(ctx, val);
-            count++;
+            for(s32 i = 0; i < TIC_PALETTE_SIZE; i++)
+            {
+                JSValue val = JS_GetPropertyUint32(ctx, argv[3], i);
+                colors[i] = (u8)(getInteger2(ctx, val, -1));
+                JS_FreeValue(ctx, val);
+                count++;
+            }
         }
-    }
-    else
-    {
-        colors[0] = (u8)(getInteger2(ctx, argv[3], -1));
-        count = 1;
+        else
+        {
+            colors[0] = (u8)(getInteger2(ctx, argv[3], -1));
+            count = 1;
+        }
     }
 
     s32 scale = getInteger2(ctx, argv[4], 1);
@@ -390,16 +453,10 @@ static JSValue js_key(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
 
     tic_key key = (tic_key)(getInteger(ctx, argv[0]));
 
-    if(key < tic_keys_count)
-        return JS_NewBool(ctx, core->api.key(tic, key));
-    else
-    {
-        JSValue err = JS_NewError(ctx);
-        JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, "unknown keyboard code"));
-        JS_Throw(ctx, err);
-    }
+    if(key >= tic_keys_count)
+        return JS_NewBool(ctx, false);
 
-    return JS_UNDEFINED;
+    return JS_NewBool(ctx, core->api.key(tic, key));
 }
 
 static JSValue js_keyr(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
@@ -414,23 +471,17 @@ static JSValue js_keyr(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
     tic_key key = (tic_key)(getInteger(ctx, argv[0]));
 
-    if(key < tic_keys_count)
-        return JS_NewBool(ctx, core->api.keyr(tic, key));
-    else
-    {
-        JSValue err = JS_NewError(ctx);
-        JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, "unknown keyboard code"));
-        JS_Throw(ctx, err);
-    }
+    if(key >= tic_keys_count)
+        return JS_NewBool(ctx, false);
 
-    return JS_UNDEFINED;
+    return JS_NewBool(ctx, core->api.keyr(tic, key));
 }
 
-static void throwError(JSContext* ctx, const char* message)
+static JSValue throwError(JSContext* ctx, const char* message)
 {
     JSValue err = JS_NewError(ctx);
     JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, message));
-    JS_Throw(ctx, err);
+    return JS_Throw(ctx, err);
 }
 
 static JSValue js_keyp(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
@@ -445,27 +496,23 @@ static JSValue js_keyp(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
     tic_key key = (tic_key)(getInteger(ctx, argv[0]));
 
-    if(key < tic_keys_count)
-    {
-        u32 hold = getInteger2(ctx, argv[1], -1);
-        u32 period = getInteger2(ctx, argv[2], -1);
+    if(key >= tic_keys_count)
+        return JS_NewBool(ctx, false);
 
-        return JS_NewBool(ctx, core->api.keyp(tic, key, hold, period));
-    }
-    else
-    {
-        throwError(ctx, "unknown keyboard code");
-    }
+    u32 hold = getInteger2(ctx, argv[1], -1);
+    u32 period = getInteger2(ctx, argv[2], -1);
 
-    return JS_UNDEFINED;
+    return JS_NewBool(ctx, core->api.keyp(tic, key, hold, period));
 }
 
 static JSValue js_sfx(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
+
+    if(argc < 1)
+        return throwError(ctx, "invalid sfx index");
 
     s32 index = getInteger2(ctx, argv[0], -1);
 
@@ -491,7 +538,8 @@ static JSValue js_sfx(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
 
                     if(!parse_note(noteStr, &note, &octave))
                     {
-                        throwError(ctx, "invalid note, should be like C#4");
+                        JS_FreeCString(ctx, noteStr);
+                        return throwError(ctx, "invalid note, should be like C#4");
                     }
 
                     JS_FreeCString(ctx, noteStr);
@@ -507,7 +555,7 @@ static JSValue js_sfx(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
     }
     else
     {
-        throwError(ctx, "unknown sfx index");
+        return throwError(ctx, "unknown sfx index");
     }
 
     s32 duration = getInteger2(ctx, argv[2], -1);
@@ -533,7 +581,7 @@ static JSValue js_sfx(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
         core->api.sfx(tic, index, note, octave, duration, channel, volumes[0] & 0xf, volumes[1] & 0xf, speed);
     }
     else
-        throwError(ctx, "unknown channel");
+        return throwError(ctx, "unknown channel");
 
     return JS_UNDEFINED;
 }
@@ -577,7 +625,6 @@ static void remapCallback(void* data, s32 x, s32 y, RemapResult* result)
 
 static JSValue js_map(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
     s32 x = getInteger2(ctx, argv[0], 0);
     s32 y = getInteger2(ctx, argv[1], 0);
@@ -590,20 +637,23 @@ static JSValue js_map(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
     static u8 colors[TIC_PALETTE_SIZE];
     s32 count = 0;
 
-    if(isArray(ctx, argv[6]))
+    if(argc >= 7)
     {
-        for(s32 i = 0; i < TIC_PALETTE_SIZE; i++)
+        if(isArray(ctx, argv[6]))
         {
-            JSValue val = JS_GetPropertyUint32(ctx, argv[6], i);
-            colors[i] = (u8)(getInteger2(ctx, val, -1));
-            JS_FreeValue(ctx, val);
-            count++;
+            for(s32 i = 0; i < TIC_PALETTE_SIZE; i++)
+            {
+                JSValue val = JS_GetPropertyUint32(ctx, argv[6], i);
+                colors[i] = (u8)(getInteger2(ctx, val, -1));
+                JS_FreeValue(ctx, val);
+                count++;
+            }
         }
-    }
-    else
-    {
-        colors[0] = (u8)(getInteger2(ctx, argv[6], 0));
-        count = 1;
+        else
+        {
+            colors[0] = (u8)(getInteger2(ctx, argv[6], 0));
+            count = 1;
+        }
     }
 
     tic_core* core = getCore(ctx);
@@ -624,8 +674,11 @@ static JSValue js_map(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
 
 static JSValue js_mget(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 2)
+        return throwError(ctx, "invalid parameters, mget(x y)");
+
     s32 x = getInteger2(ctx, argv[0], 0);
     s32 y = getInteger2(ctx, argv[1], 0);
 
@@ -638,8 +691,11 @@ static JSValue js_mget(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
 static JSValue js_mset(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 3)
+        return throwError(ctx, "invalid parameters, mset(x y tile_id)");
+
     s32 x = getInteger2(ctx, argv[0], 0);
     s32 y = getInteger2(ctx, argv[1], 0);
     u8 value = (u8)(getInteger2(ctx, argv[2], 0));
@@ -654,8 +710,11 @@ static JSValue js_mset(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
 static JSValue js_peek(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 1)
+        return throwError(ctx, "invalid parameters, peek(addr [bits])");
+
     s32 address = getInteger(ctx, argv[0]);
     s32 bits = getInteger2(ctx, argv[1], BITS_IN_BYTE);
 
@@ -667,8 +726,11 @@ static JSValue js_peek(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
 static JSValue js_poke(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 2)
+        return throwError(ctx, "invalid parameters, poke(addr value [bits])");
+
     s32 address = getInteger(ctx, argv[0]);
     u8 value = (u8)(getInteger(ctx, argv[1]));
     s32 bits = getInteger2(ctx, argv[2], BITS_IN_BYTE);
@@ -824,10 +886,8 @@ static JSValue js_pmem(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
         return JS_NewInt32(ctx, val);
     }
-    else
-        throwError(ctx, "invalid persistent tic index");
 
-    return JS_UNDEFINED;
+    return throwError(ctx, "invalid persistent tic index");
 }
 
 static JSValue js_time(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
@@ -882,8 +942,11 @@ static JSValue js_font(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
     s32 scale = getInteger2(ctx, argv[7], 1);
     bool alt = JS_ToBool(ctx, argv[8]);
 
-    s32 size = scale ? core->api.font(tic, text, x, y, &chromakey, 1, width, height, fixed, scale, alt) : 0;
+    char* bytes = tic_tool_utf8_latin1(text);
 
+    s32 size = scale ? core->api.font(tic, bytes ? bytes : text, x, y, &chromakey, 1, width, height, fixed, scale, alt) : 0;
+
+    free(bytes);
     JS_FreeCString(ctx, text);
     return JS_NewInt32(ctx, size);
 }
@@ -914,8 +977,11 @@ static JSValue js_mouse(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
 
 static JSValue js_circ(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 4)
+        return throwError(ctx, "invalid parameters, circ(x y radius color)");
+
     s32 x = getInteger(ctx, argv[0]);
     s32 y = getInteger(ctx, argv[1]);
     s32 radius = getInteger(ctx, argv[2]);
@@ -924,15 +990,18 @@ static JSValue js_circ(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.circ(tic, x, y, radius, (u8)(color));
+    core->api.circ(tic, x, y, radius, (u32)(color));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_circb(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 4)
+        return throwError(ctx, "invalid parameters, circb(x y radius color)");
+
     s32 x = getInteger(ctx, argv[0]);
     s32 y = getInteger(ctx, argv[1]);
     s32 radius = getInteger(ctx, argv[2]);
@@ -941,15 +1010,18 @@ static JSValue js_circb(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.circb(tic, x, y, radius, (u8)(color));
+    core->api.circb(tic, x, y, radius, (u32)(color));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_elli(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 5)
+        return throwError(ctx, "invalid parameters, elli(x y a b color)");
+
     s32 x = getInteger(ctx, argv[0]);
     s32 y = getInteger(ctx, argv[1]);
     s32 a = getInteger(ctx, argv[2]);
@@ -959,15 +1031,18 @@ static JSValue js_elli(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.elli(tic, x, y, a, b, (u8)(color));
+    core->api.elli(tic, x, y, a, b, (u32)(color));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_ellib(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 5)
+        return throwError(ctx, "invalid parameters, ellib(x y a b color)");
+
     s32 x = getInteger(ctx, argv[0]);
     s32 y = getInteger(ctx, argv[1]);
     s32 a = getInteger(ctx, argv[2]);
@@ -977,15 +1052,18 @@ static JSValue js_ellib(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.ellib(tic, x, y, a, b, (u8)(color));
+    core->api.ellib(tic, x, y, a, b, (u32)(color));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_paint(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 3)
+        return throwError(ctx, "invalid parameters, paint(x y color [bordercolor])");
+
     s32 x = getInteger(ctx, argv[0]);
     s32 y = getInteger(ctx, argv[1]);
     s32 color = getInteger(ctx, argv[2]);
@@ -994,15 +1072,18 @@ static JSValue js_paint(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.paint(tic, x, y, (u8)(color), (u8)(bordercolor));
+    core->api.paint(tic, x, y, (u32)(color), (u8)(bordercolor));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_tri(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 7)
+        return throwError(ctx, "invalid parameters, tri(x1 y1 x2 y2 x3 y3 color)");
+
     float pt[6];
 
     for(s32 i = 0; i < COUNT_OF(pt); i++)
@@ -1013,15 +1094,18 @@ static JSValue js_tri(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueCo
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.tri(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u8)(color));
+    core->api.tri(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u32)(color));
 
     return JS_UNDEFINED;
 }
 
 static JSValue js_trib(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 7)
+        return throwError(ctx, "invalid parameters, trib(x1 y1 x2 y2 x3 y3 color)");
+
     float pt[6];
 
     for(s32 i = 0; i < COUNT_OF(pt); i++)
@@ -1032,7 +1116,7 @@ static JSValue js_trib(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.trib(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u8)(color));
+    core->api.trib(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u32)(color));
 
     return JS_UNDEFINED;
 }
@@ -1087,7 +1171,6 @@ static JSValue js_textri(JSContext* ctx, JSValueConst this_val, s32 argc, JSValu
 
 static JSValue js_ttri(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
     float pt[12];
 
@@ -1096,35 +1179,41 @@ static JSValue js_ttri(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
-    tic_texture_src src = getInteger(ctx, argv[12]);
+    tic_texture_src src = argc >= 13 ? getInteger(ctx, argv[12]) : tic_tiles_texture;
 
     static u8 colors[TIC_PALETTE_SIZE];
     s32 count = 0;
-    if(isArray(ctx, argv[13]))
+    if(argc >= 14)
     {
-        for(s32 i = 0; i < TIC_PALETTE_SIZE; i++)
+        if(isArray(ctx, argv[13]))
         {
-            JSValue val = JS_GetPropertyUint32(ctx, argv[13], i);
-            colors[i] = (u8)(getInteger2(ctx, val, -1));
-            JS_FreeValue(ctx, val);
-            count++;
+            for(s32 i = 0; i < TIC_PALETTE_SIZE; i++)
+            {
+                JSValue val = JS_GetPropertyUint32(ctx, argv[13], i);
+                colors[i] = (u8)(getInteger2(ctx, val, -1));
+                JS_FreeValue(ctx, val);
+                count++;
+            }
+        }
+        else
+        {
+            colors[0] = (u8)(getInteger2(ctx, argv[13], 0));
+            count = 1;
         }
     }
-    else
-    {
-        colors[0] = (u8)(getInteger2(ctx, argv[13], 0));
-        count = 1;
-    }
 
-    float z[3];
-    bool depth = true;
+    float z[3] = {0, 0, 0};
+    bool depth = argc >= 17;
 
-    for(s32 i = 0, index = 14; i < COUNT_OF(z); i++, index++)
+    if(depth)
     {
-        if(JS_IsUndefined(argv[index]))
-            depth = false;
-        else
-            z[i] = getNumber(ctx, argv[index]);
+        for(s32 i = 0; i < COUNT_OF(z); i++)
+        {
+            if(JS_IsUndefined(argv[14 + i]))
+                depth = false;
+            else
+                z[i] = getNumber(ctx, argv[14 + i]);
+        }
     }
 
     core->api.ttri(tic, pt[0], pt[1],        //  xy 1
@@ -1171,8 +1260,7 @@ static JSValue js_music(JSContext* ctx, JSValueConst this_val, s32 argc, JSValue
     {
         if(track > MUSIC_TRACKS - 1)
         {
-            throwError(ctx, "invalid music track index");
-            return JS_UNDEFINED;
+            return throwError(ctx, "invalid music track index");
         }
 
         s32 frame = getInteger2(ctx, argv[1], -1);
@@ -1217,7 +1305,7 @@ static JSValue js_sync(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
     if(bank >= 0 && bank < TIC_BANKS)
         core->api.sync(tic, mask, bank, toCart);
     else
-        throwError(ctx, "sync() error, invalid bank");
+        return throwError(ctx, "sync() error, invalid bank");
 
     return JS_UNDEFINED;
 }
@@ -1251,8 +1339,11 @@ static JSValue js_fget(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueC
 
 static JSValue js_fset(JSContext* ctx, JSValueConst this_val, s32 argc, JSValueConst* argv)
 {
-    (void)argc;
     (void)this_val;
+
+    if(argc < 3)
+        return throwError(ctx, "invalid parameters, fset(sprite_id flag bool)");
+
     tic_core* core = getCore(ctx);
     tic_mem* tic = (tic_mem*)core;
 
@@ -1693,8 +1784,8 @@ static void evalJs(tic_mem* tic, const char* code)
 
     // Nothing has been run yet, so there is no context to evaluate against
     // and nowhere to report to either: core->data is assigned in
-    // tic_core_tick, and js_dump_obj below reaches through it. Reporting the
-    // absence of a context is what used to crash here.
+    // tic_core_tick, and the error report below reaches through it. Reporting
+    // the absence of a context is what used to crash here.
     if(!ctx) return;
 
     JSValue ret = JS_Eval(ctx, code, strlen(code), "<eval>", JS_EVAL_TYPE_GLOBAL);
@@ -1736,6 +1827,7 @@ TIC_EXPORT const tic_script EXPORT_SCRIPT(Js) =
 
         .getOutline = getJsOutline,
         .eval = evalJs,
+        .errorLine = jsErrorLine,
 
         .blockCommentStart = "/*",
         .blockCommentEnd = "*/",
@@ -1752,3 +1844,10 @@ TIC_EXPORT const tic_script EXPORT_SCRIPT(Js) =
         .demo = {DemoRom, sizeof DemoRom, NULL},
         .mark = {MarkRom, sizeof MarkRom, "jsmark.tic"},
 };
+
+#if !defined(TIC_RUNTIME_STATIC)
+
+#include "../../build/runtime_versions.h"
+TIC_EXPORT const char* SCRIPT_RUNTIME_VERSION = TIC_RUNTIME_VERSION_JS;
+
+#endif

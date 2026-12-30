@@ -18,6 +18,7 @@ build/uwp/tic/BundleArtifacts/
 build/android/gen/
 build/android/libs/
 build/android/obj/
+build/android-sokol/*.apk
 build/itch.io/tic.js
 build/itch.io/console.zip
 build/uwp/code8/ARM/
@@ -135,7 +136,6 @@ lib/
 build/*.cmake
 CMakeCache.txt
 Makefile
-!build/rpi/*
 !build/baremetalpi/Makefile
 !build/baremetalpi/boot/Makefile
 !build/baremetalpi/toolchain.cmake

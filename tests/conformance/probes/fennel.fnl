@@ -195,6 +195,13 @@
     (pix 1 1)
     ))
 
+(probe :rect/pattern
+  (fn []
+    (cls 0)
+    (rect 1 1 3 3 (+ 6 (* 8 256) (* 42405 65536)))
+    (pix 1 1)
+    ))
+
 ;; rectb
 
 (probe :rectb/border
@@ -613,6 +620,13 @@
     (paint 5 5 6)
     (pix 0 0)
     (pix 239 135)
+    ))
+
+(probe :paint/pattern
+  (fn []
+    (cls 0)
+    (paint 5 5 (+ 6 (* 8 256) (* 42405 65536)))
+    (pix 0 0)
     ))
 
 (probe :paint/missing-color

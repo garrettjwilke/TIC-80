@@ -25,11 +25,19 @@
 #include "tools.h"
 #include "tilesheet.h"
 #include "render.h"
+#include "keylayout.h"
 #if defined(TOUCH_INPUT_SUPPORT)
 #include "controls.h"
 #endif
 #include "sgamepad.h"
 #include "sokol.h"
+
+#if defined(__ANDROID__)
+#include "android.h"
+
+#include <android/input.h>
+#include <android/keycodes.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,16 +88,15 @@ static struct
     {
         bool state[tic_keys_count];
         bool pressed[tic_keys_count];
+        // Every key down this tick: the RAM buffer carries four, the gamepad
+        // mapping asks for any of them.
+        bool full[tic_keys_count];
         // Characters arrive faster than the machine ticks; a single slot would
         // keep only the last of a burst. `taken` is the frame's answer to
         // whether anything wanted them.
         char queue[64];
         s32 head, tail;
         bool taken;
-
-        // A CHAR event carries no key code, so the key it belongs to is the
-        // one that went down last.
-        sapp_keycode lastCode;
     } keyboard;
 
 #if defined(TOUCH_INPUT_SUPPORT)
@@ -121,11 +128,16 @@ static struct
     bool started;
 
     bool fullscreen;
-    bool layoutKnown;
+    tic_layout layout; // the layout the OS last reported for the key positions
 
     // The menu button — the on-screen control or a pad's own — as it was last
     // frame: the ESC it stands for is written on its edge.
     bool menuDown;
+
+    // The pads the last frame saw: the bar hears of a change once, and the
+    // first frame is a baseline, not an event.
+    s32 pads;
+    bool padsKnown;
 } platform;
 
 // sokol keeps no logger of its own: given none it says nothing, which is what
@@ -183,6 +195,12 @@ static const char* getAppFolder(void)
     // Mounted from IndexedDB by the page, see the change's M1 notes.
     snprintf(appFolder, sizeof appFolder, "/" TIC_PACKAGE "/" TIC_NAME "/");
 
+#elif defined(__ANDROID__)
+
+    // The same folder the SDL layer gives the gradle app.
+    const char* folder = android_app_folder();
+    snprintf(appFolder, sizeof appFolder, "%s", folder ? folder : "");
+
 #elif defined(__APPLE__)
 
     snprintf(appFolder, sizeof appFolder, "%s/Library/Application Support/" TIC_PACKAGE "/" TIC_NAME "/", getenv("HOME"));
@@ -236,7 +254,7 @@ static void make_folder(const char* path)
 #endif
 
 // sokol's key codes are physical positions, the same as SDL's scancodes, so
-// this table is the whole keyboard translation.
+// this table names the position; keylayout.c then asks the OS what it prints.
 static const u8 Keymap[] =
     {
         [SAPP_KEYCODE_SPACE] = tic_key_space,
@@ -344,8 +362,59 @@ static const u8 Keymap[] =
 static tic_key translate_key(sapp_keycode code)
 {
     const u32 key = (u32)code;
+    const tic_key position = key < (u32)COUNT_OF(Keymap) ? (tic_key)Keymap[key] : tic_key_unknown;
 
-    return key < (u32)COUNT_OF(Keymap) ? (tic_key)Keymap[key] : tic_key_unknown;
+    return position == tic_key_unknown ? position : tic_sys_layout_key(position);
+}
+
+// Asks the OS for the layout again and moves the keys held across a change to
+// the slots their new characters name; a release then finds them.
+static void refresh_layout(void)
+{
+    enum
+    {
+        CharKeys = tic_key_space - tic_key_a + 1,
+    };
+
+    tic_key before[CharKeys], after[CharKeys];
+
+    for(s32 i = 0; i < CharKeys; i++)
+        before[i] = tic_sys_layout_key((tic_key)(tic_key_a + i));
+
+    const tic_layout layout = tic_sys_layout_refresh();
+
+    bool moved = false;
+
+    for(s32 i = 0; i < CharKeys; i++)
+    {
+        after[i] = tic_sys_layout_key((tic_key)(tic_key_a + i));
+        moved = moved || after[i] != before[i];
+    }
+
+    if(moved)
+    {
+        bool state[tic_keys_count], pressed[tic_keys_count];
+
+        memcpy(state, platform.keyboard.state, sizeof state);
+        memcpy(pressed, platform.keyboard.pressed, sizeof pressed);
+
+        // The character slots are rebuilt from the positions; the rest stay.
+        for(s32 i = tic_key_a; i <= tic_key_space; i++)
+            platform.keyboard.state[i] = platform.keyboard.pressed[i] = false;
+
+        for(s32 i = 0; i < CharKeys; i++)
+            if(after[i] != tic_key_unknown && before[i] != tic_key_unknown)
+            {
+                platform.keyboard.state[after[i]] |= state[before[i]];
+                platform.keyboard.pressed[after[i]] |= pressed[before[i]];
+            }
+    }
+
+    if(platform.studio && layout != platform.layout)
+    {
+        platform.layout = layout;
+        studio_keymapchanged(platform.studio, layout);
+    }
 }
 
 static void handle_key(sapp_keycode code, bool down)
@@ -361,6 +430,188 @@ static void handle_key(sapp_keycode code, bool down)
 
     platform.keyboard.state[key] = down;
 }
+
+#if defined(__ANDROID__)
+
+// The Android key codes the studio reads, in sokol's physical positions.
+static sapp_keycode android_keycode(int code)
+{
+    if(code >= AKEYCODE_A && code <= AKEYCODE_Z)
+        return (sapp_keycode)(SAPP_KEYCODE_A + (code - AKEYCODE_A));
+
+    if(code >= AKEYCODE_0 && code <= AKEYCODE_9)
+        return (sapp_keycode)(SAPP_KEYCODE_0 + (code - AKEYCODE_0));
+
+    if(code >= AKEYCODE_F1 && code <= AKEYCODE_F12)
+        return (sapp_keycode)(SAPP_KEYCODE_F1 + (code - AKEYCODE_F1));
+
+    if(code >= AKEYCODE_NUMPAD_0 && code <= AKEYCODE_NUMPAD_9)
+        return (sapp_keycode)(SAPP_KEYCODE_KP_0 + (code - AKEYCODE_NUMPAD_0));
+
+    switch(code)
+    {
+        case AKEYCODE_SPACE: return SAPP_KEYCODE_SPACE;
+        case AKEYCODE_APOSTROPHE: return SAPP_KEYCODE_APOSTROPHE;
+        case AKEYCODE_COMMA: return SAPP_KEYCODE_COMMA;
+        case AKEYCODE_MINUS: return SAPP_KEYCODE_MINUS;
+        case AKEYCODE_PERIOD: return SAPP_KEYCODE_PERIOD;
+        case AKEYCODE_SLASH: return SAPP_KEYCODE_SLASH;
+        case AKEYCODE_SEMICOLON: return SAPP_KEYCODE_SEMICOLON;
+        case AKEYCODE_EQUALS: return SAPP_KEYCODE_EQUAL;
+        case AKEYCODE_LEFT_BRACKET: return SAPP_KEYCODE_LEFT_BRACKET;
+        case AKEYCODE_BACKSLASH: return SAPP_KEYCODE_BACKSLASH;
+        case AKEYCODE_RIGHT_BRACKET: return SAPP_KEYCODE_RIGHT_BRACKET;
+        case AKEYCODE_GRAVE: return SAPP_KEYCODE_GRAVE_ACCENT;
+        case AKEYCODE_ESCAPE: return SAPP_KEYCODE_ESCAPE;
+        case AKEYCODE_ENTER: return SAPP_KEYCODE_ENTER;
+        case AKEYCODE_DPAD_CENTER: return SAPP_KEYCODE_ENTER;
+        case AKEYCODE_TAB: return SAPP_KEYCODE_TAB;
+        case AKEYCODE_DEL: return SAPP_KEYCODE_BACKSPACE;
+        case AKEYCODE_INSERT: return SAPP_KEYCODE_INSERT;
+        case AKEYCODE_FORWARD_DEL: return SAPP_KEYCODE_DELETE;
+        case AKEYCODE_DPAD_RIGHT: return SAPP_KEYCODE_RIGHT;
+        case AKEYCODE_DPAD_LEFT: return SAPP_KEYCODE_LEFT;
+        case AKEYCODE_DPAD_DOWN: return SAPP_KEYCODE_DOWN;
+        case AKEYCODE_DPAD_UP: return SAPP_KEYCODE_UP;
+        case AKEYCODE_PAGE_UP: return SAPP_KEYCODE_PAGE_UP;
+        case AKEYCODE_PAGE_DOWN: return SAPP_KEYCODE_PAGE_DOWN;
+        case AKEYCODE_MOVE_HOME: return SAPP_KEYCODE_HOME;
+        case AKEYCODE_MOVE_END: return SAPP_KEYCODE_END;
+        case AKEYCODE_CAPS_LOCK: return SAPP_KEYCODE_CAPS_LOCK;
+        case AKEYCODE_SHIFT_LEFT: return SAPP_KEYCODE_LEFT_SHIFT;
+        case AKEYCODE_SHIFT_RIGHT: return SAPP_KEYCODE_RIGHT_SHIFT;
+        case AKEYCODE_CTRL_LEFT: return SAPP_KEYCODE_LEFT_CONTROL;
+        case AKEYCODE_CTRL_RIGHT: return SAPP_KEYCODE_RIGHT_CONTROL;
+        case AKEYCODE_ALT_LEFT: return SAPP_KEYCODE_LEFT_ALT;
+        case AKEYCODE_ALT_RIGHT: return SAPP_KEYCODE_RIGHT_ALT;
+        case AKEYCODE_NUMPAD_ENTER: return SAPP_KEYCODE_KP_ENTER;
+        case AKEYCODE_NUMPAD_ADD: return SAPP_KEYCODE_KP_ADD;
+        case AKEYCODE_NUMPAD_SUBTRACT: return SAPP_KEYCODE_KP_SUBTRACT;
+        case AKEYCODE_NUMPAD_MULTIPLY: return SAPP_KEYCODE_KP_MULTIPLY;
+        case AKEYCODE_NUMPAD_DIVIDE: return SAPP_KEYCODE_KP_DIVIDE;
+        case AKEYCODE_NUMPAD_DOT: return SAPP_KEYCODE_KP_DECIMAL;
+        default: return SAPP_KEYCODE_INVALID;
+    }
+}
+
+static bool update_mouse(float x, float y);
+
+// sokol_app reports Android's MotionEvents as touches only and drops the
+// hover, so a mouse is read here, before its own handling.
+static bool android_mouse_event(const AInputEvent* event)
+{
+    // The queue is live before the first frame makes the studio, and the
+    // mouse has nowhere to be read into yet.
+    if(!platform.studio)
+        return true;
+
+    const int action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+
+    if(action == AMOTION_EVENT_ACTION_HOVER_EXIT || action == AMOTION_EVENT_ACTION_OUTSIDE)
+    {
+        // The pointer left the window: off the machine's screen, or it keeps
+        // drawing its cursor where it left.
+        platform.pointer.x = platform.pointer.y = -1.0f;
+        platform.pointer.left = platform.pointer.right = platform.pointer.middle = false;
+        platform.input.mouse.x = (u8)-1;
+        platform.input.mouse.y = (u8)-1;
+        android_pointer_show(true);
+        return true;
+    }
+
+    if(action == AMOTION_EVENT_ACTION_CANCEL)
+    {
+        platform.pointer.left = platform.pointer.right = platform.pointer.middle = false;
+        return true;
+    }
+
+    if(action == AMOTION_EVENT_ACTION_SCROLL)
+    {
+        // The wheel sends fractions of a notch; the machine reads whole ones.
+        platform.pointer.scrollX += AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HSCROLL, 0);
+        platform.pointer.scrollY += AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_VSCROLL, 0);
+
+        const s32 x = (s32)platform.pointer.scrollX;
+        const s32 y = (s32)platform.pointer.scrollY;
+
+        platform.pointer.scrollX -= (float)x;
+        platform.pointer.scrollY -= (float)y;
+
+        platform.input.mouse.scrollx += (s16)x;
+        platform.input.mouse.scrolly += (s16)y;
+
+        return true;
+    }
+
+    // The event is in window pixels and the machine's screen is framebuffer
+    // pixels; sokol scales its own touches the same way.
+    const float scale = sapp_dpi_scale();
+
+    platform.pointer.x = AMotionEvent_getX(event, 0) * scale;
+    platform.pointer.y = AMotionEvent_getY(event, 0) * scale;
+
+    // The state is the buttons held after the event: a press includes its
+    // button, a release no longer does.
+    const int buttons = AMotionEvent_getButtonState(event);
+
+    platform.pointer.left = (buttons & AMOTION_EVENT_BUTTON_PRIMARY) != 0;
+    platform.pointer.right = (buttons & AMOTION_EVENT_BUTTON_SECONDARY) != 0;
+    platform.pointer.middle = (buttons & AMOTION_EVENT_BUTTON_TERTIARY) != 0;
+
+    update_mouse(platform.pointer.x, platform.pointer.y);
+
+    return true;
+}
+
+// sokol_app reads only BACK on Android — and quits on it — so the keyboard,
+// the pads and the mouse are read here, before its own handling.
+static bool android_native_event(const void* native_event)
+{
+    const AInputEvent* event = native_event;
+    const int source = AInputEvent_getSource(event);
+
+    // A mouse or DeX's desktop mouse, which also carries the touchscreen bit.
+    if(AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
+       (source & AINPUT_SOURCE_MOUSE) == AINPUT_SOURCE_MOUSE)
+        return android_mouse_event(event);
+
+    // A DPAD-only source is a TV remote: its keys belong to the studio's menus.
+    // Matched whole: a keyboard (0x101) shares bit 0 with AINPUT_SOURCE_GAMEPAD.
+    const bool pad = (source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD ||
+                     (source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK;
+
+    if(pad)
+    {
+        sgamepad_android_event(event);
+        return true;
+    }
+
+    if(AInputEvent_getType(event) != AINPUT_EVENT_TYPE_KEY)
+        return false;
+
+    const int action = AKeyEvent_getAction(event);
+
+    if(action != AKEY_EVENT_ACTION_DOWN && action != AKEY_EVENT_ACTION_UP)
+        return false;
+
+    const bool down = action == AKEY_EVENT_ACTION_DOWN;
+    const int code = AKeyEvent_getKeyCode(event);
+
+    if(code == AKEYCODE_BACK)
+    {
+        handle_key(SAPP_KEYCODE_ESCAPE, down);
+        return true;
+    }
+
+    const sapp_keycode key = android_keycode(code);
+
+    if(key == SAPP_KEYCODE_INVALID)
+        return false;
+
+    handle_key(key, down);
+    return true;
+}
+#endif
 
 #if defined(__EMSCRIPTEN__)
 // Ctrl on a character key rides the bubble sokol leaves for text, and Ctrl+R
@@ -393,6 +644,10 @@ static bool update_mouse(float x, float y)
     // The machine draws a cursor of its own on its screen, so the system one
     // is hidden there and left alone everywhere else on the window.
     sapp_show_mouse(!inside);
+#if defined(__ANDROID__)
+    // sokol_app has no cursor on Android: the window's view has the icon.
+    android_pointer_show(!inside);
+#endif
 
     // A captured pointer has no place on the screen to be at, and a pointer
     // off the screen is a mouse the machine is told is off its screen: left
@@ -463,15 +718,25 @@ static void build_input(void)
     const ControlsState* controls = controls_state();
 #endif
 
-    for(tic_key i = 0; i < tic_keys_count && c < TIC80_KEY_BUFFER; i++)
-        if(platform.keyboard.state[i] || platform.keyboard.pressed[i]
+    for(tic_key i = 0; i < tic_keys_count; i++)
+    {
+        bool down = platform.keyboard.state[i] || platform.keyboard.pressed[i];
+
 #if defined(TOUCH_INPUT_SUPPORT)
-           // The on-screen keyboard's escape is the menu, not a key to hold,
-           // and is written below as the edge it is.
-           || (controls->visible && controls->keys[i] && i != tic_key_escape)
+        // The on-screen keyboard's escape is the menu, not a key to hold, and
+        // is written below as the edge it is.
+        if(controls->visible && controls->keys[i] && i != tic_key_escape)
+            down = true;
 #endif
-        )
+
+        platform.keyboard.full[i] = down;
+
+        if(down && c < TIC80_KEY_BUFFER)
             input->keyboard.keys[c++] = i;
+    }
+
+    // The mapping reads the whole state; the buffer keeps its four keys.
+    studio_keyboard_state(platform.studio, platform.keyboard.full);
 
     while(c < TIC80_KEY_BUFFER)
         input->keyboard.keys[c++] = tic_key_unknown;
@@ -554,7 +819,7 @@ static ControlsMode controls_mode(void)
     return controls_mode_none;
 }
 
-#if !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 // A desktop has no touch screen to try the controls on, so the mouse stands in
 // for a finger: moving it brings the controls out and holding the button
 // presses what it is over. Debug affordance, and only for this experiment.
@@ -572,7 +837,7 @@ static void desktop_pointer(void)
 
 static void controls_frame(float dt)
 {
-#if !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
     desktop_pointer();
 #endif
 
@@ -725,38 +990,6 @@ static s32 max_scale(void)
     return scale > 0 ? scale : 1;
 }
 
-// Which layout the keyboard is in, guessed from a typed character: sokol's key
-// codes are positions, so a position that types something else names the layout.
-static void learn_layout(sapp_keycode code, uint32_t unicode)
-{
-    static const struct
-    {
-        sapp_keycode code;
-        char us;
-        tic_layout layout;
-    } Probes[] =
-        {
-            {SAPP_KEYCODE_Q, 'q', tic_layout_qwerty},
-            {SAPP_KEYCODE_W, 'w', tic_layout_qwerty},
-            {SAPP_KEYCODE_Q, 'a', tic_layout_azerty},
-            {SAPP_KEYCODE_W, 'z', tic_layout_azerty},
-            {SAPP_KEYCODE_Y, 'z', tic_layout_qwertz},
-            {SAPP_KEYCODE_Q, 'x', tic_layout_de_neo},
-            {SAPP_KEYCODE_Q, 'j', tic_layout_de_bone},
-        };
-
-    if(platform.layoutKnown || unicode > 0x7f)
-        return;
-
-    for(s32 i = 0; i < COUNT_OF(Probes); i++)
-        if(Probes[i].code == code && (char)unicode == Probes[i].us)
-        {
-            platform.layoutKnown = true;
-            studio_keymapchanged(platform.studio, Probes[i].layout);
-            return;
-        }
-}
-
 // A browser starts the audio context suspended, and only a gesture may start
 // it. sokol's own hook is one-shot and listens on the release, so a gesture
 // that lands while the module is still loading — or a resume the browser
@@ -774,6 +1007,25 @@ static void resume_audio(void)
     });
     // clang-format on
 #endif
+}
+
+#if defined(__ANDROID__)
+static void update_insets(void)
+{
+    android_insets(&platform.insets.top, &platform.insets.right,
+                   &platform.insets.bottom, &platform.insets.left);
+}
+#endif
+
+static void setup_audio(void)
+{
+    if(saudio_isvalid())
+        return;
+
+    saudio_setup(&(saudio_desc){
+        .sample_rate = TIC80_SAMPLERATE,
+        .num_channels = TIC80_SAMPLE_CHANNELS,
+        TIC80_LOGGER});
 }
 
 #if defined(__EMSCRIPTEN__)
@@ -850,12 +1102,15 @@ static void event_cb(const sapp_event* event)
     switch(event->type)
     {
         case SAPP_EVENTTYPE_KEY_DOWN:
+            // A layout the OS switched to applies to the key going down now.
+            if(!event->key_repeat)
+                refresh_layout();
+
             // A key the browser repeats is the same press, and the audio context
             // has been asked already.
             if(!platform.keyboard.state[translate_key(event->key_code)])
                 resume_audio();
 
-            platform.keyboard.lastCode = event->key_code;
             handle_key(event->key_code, true);
 
             // A Cmd press after a focus change can evade sokol's flag tracking,
@@ -881,8 +1136,6 @@ static void event_cb(const sapp_event* event)
             // Control characters are keys of their own, not text.
             if(event->char_code >= 32 && event->char_code < 127 && platform.keyboard.head - platform.keyboard.tail < (s32)COUNT_OF(platform.keyboard.queue))
                 platform.keyboard.queue[platform.keyboard.head++ % COUNT_OF(platform.keyboard.queue)] = (char)event->char_code;
-
-            learn_layout(platform.keyboard.lastCode, event->char_code);
             break;
 
         case SAPP_EVENTTYPE_UNFOCUSED:
@@ -917,7 +1170,7 @@ static void event_cb(const sapp_event* event)
                 clipboard_read_web(false);
 #endif
 
-#if defined(TOUCH_INPUT_SUPPORT) && !defined(__EMSCRIPTEN__)
+#if defined(TOUCH_INPUT_SUPPORT) && !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
             // Desktop only: see desktop_pointer() — the mouse stands in for a finger.
             if(!platform.touch.seen)
                 platform.touch.timeout = TOUCH_TIMEOUT;
@@ -960,6 +1213,15 @@ static void event_cb(const sapp_event* event)
         }
 
         case SAPP_EVENTTYPE_RESUMED:
+#if defined(__ANDROID__)
+            // Android keeps the EGL context across a pause; sokol_app makes the
+            // surface again, so the renderer is left as it is.
+            if(saudio_isvalid())
+                saudio_shutdown();
+
+            setup_audio();
+            update_insets();
+#else
             // A browser takes the GL context away when the page goes to the
             // background and hands a new one back on the way in — everything the
             // layer made belonged to the old one, so all of it is made again.
@@ -975,7 +1237,15 @@ static void event_cb(const sapp_event* event)
 #if defined(TOUCH_INPUT_SUPPORT)
             controls_init(studio_config(platform.studio)->cart);
 #endif
+#endif
             break;
+
+#if defined(__ANDROID__)
+        case SAPP_EVENTTYPE_SUSPENDED:
+            if(saudio_isvalid())
+                saudio_shutdown();
+            break;
+#endif
 
 #if defined(TOUCH_INPUT_SUPPORT)
         case SAPP_EVENTTYPE_TOUCHES_BEGAN:
@@ -1043,6 +1313,8 @@ static void event_cb(const sapp_event* event)
             // clang-format off
         EM_ASM(Module.tic80Viewport());
             // clang-format on
+#elif defined(__ANDROID__)
+            update_insets();
 #endif
             break;
 
@@ -1056,12 +1328,26 @@ static void frame_cb(void)
     if(studio_alive(platform.studio))
     {
         sapp_quit();
+#if defined(__ANDROID__)
+        android_finish();
+#endif
         return;
     }
 
     const double dt = stm_sec(stm_laptime(&platform.lastTime));
 
     sgamepad_record_state();
+
+    // The bar hears of a change once, not of every frame the count holds. The
+    // first frame is the baseline: a pad already plugged in is no event.
+    const s32 pads = sgamepad_num_connected();
+
+    if(platform.padsKnown && pads != platform.pads)
+        studio_gamepad(platform.studio, pads > platform.pads);
+
+    platform.pads = pads;
+    platform.padsKnown = true;
+
     controls_frame((float)dt);
 
     platform.accumulator += dt;
@@ -1154,8 +1440,10 @@ static void set_window_icon(void)
 // The studio, made the same way by the windowed run and the console-only one.
 static Studio* create_studio(s32 scale)
 {
+    const tic_layout layout = platform.layout == tic_layout_unknown ? tic_layout_qwerty : platform.layout;
+
     return studio_create(platform.argc, platform.argv, TIC80_SAMPLERATE,
-                         TIC80_PIXEL_COLOR_RGBA8888, platform.appFolder, scale, tic_layout_qwerty);
+                         TIC80_PIXEL_COLOR_RGBA8888, platform.appFolder, scale, layout);
 }
 
 static void init_cb(void)
@@ -1172,16 +1460,18 @@ static void init_cb(void)
     // The page mounts its own folder; elsewhere the entry point made it.
     platform.appFolder = getAppFolder();
 
+#if defined(__ANDROID__)
+    // The view is attached by now, which is when the insets can be read.
+    update_insets();
+#endif
+
     sg_setup(&(sg_desc){
         .environment = sglue_environment(),
         TIC80_LOGGER});
 
     render_init();
 
-    saudio_setup(&(saudio_desc){
-        .sample_rate = TIC80_SAMPLERATE,
-        .num_channels = TIC80_SAMPLE_CHANNELS,
-        TIC80_LOGGER});
+    setup_audio();
 
     platform.studio = create_studio(max_scale());
 
@@ -1211,7 +1501,16 @@ static void cleanup_cb(void)
 #if defined(TOUCH_INPUT_SUPPORT)
     controls_shutdown();
 #endif
-    saudio_shutdown();
+#if defined(__TIC_LINUX__)
+    // PipeWire's ALSA plugin can block in snd_pcm_drain() or snd_pcm_close()
+    // while shutting down. The process exits as soon as this callback
+    // returns, so let the OS close the PCM instead of risking a window that
+    // never goes away.
+    // https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/1467
+#else
+    if(saudio_isvalid())
+        saudio_shutdown();
+#endif
     render_shutdown();
     sg_shutdown();
 }
@@ -1229,6 +1528,11 @@ static sapp_desc app_desc(void)
         .width = TIC80_FULLWIDTH * 4,
         .height = TIC80_FULLHEIGHT * 4,
         .window_title = TIC_TITLE,
+#if defined(SOKOL_GLES3)
+        // The renderer's shaders are `#version 300 es`; sokol_app asks for
+        // GLES 3.1 by default on Linux and Android, which older GPUs lack.
+        .gl = {.major_version = 3, .minor_version = 0},
+#endif
         TIC80_LOGGER
             // The framebuffer follows the display's own pixels wherever there are
             // more of them than the window has: on a Retina screen and on a phone
@@ -1245,6 +1549,9 @@ static sapp_desc app_desc(void)
         .enable_clipboard = true,
         // The largest code the editor takes, PRO's TIC_CODE_SIZE, plus the terminator.
         .clipboard_size = TIC_CODE_SIZE + 1,
+#if defined(__ANDROID__)
+        .android.native_event_cb = android_native_event,
+#endif
 #if !defined(__EMSCRIPTEN__)
         // A handful; the layer still loads the first of them only.
         .enable_dragndrop = true,
@@ -1259,6 +1566,10 @@ static sapp_desc app_desc(void)
 // mounting is asynchronous — so the application starts from the callback.
 EMSCRIPTEN_KEEPALIVE void sokol_start(void)
 {
+    // Before sokol listens for keys: the layout listener has to see a key
+    // before the key handler asks what it prints.
+    platform.layout = tic_sys_layout_refresh();
+
     sapp_desc desc = app_desc();
     sapp_run(&desc);
 }
@@ -1330,6 +1641,37 @@ int main(int argc, char* argv[])
     return 0;
 }
 
+#elif defined(__ANDROID__)
+
+// sokol_app owns the entry on Android: it calls this from ANativeActivity_onCreate.
+sapp_desc sokol_main(int argc, char* argv[])
+{
+    // sokol_app calls this with no arguments; the studio's parser wants one.
+    static char name[] = "tic80";
+    static char* none[] = {name, NULL};
+
+    if(argc < 1)
+    {
+        argc = 1;
+        argv = none;
+    }
+
+    platform.argc = argc;
+    platform.argv = argv;
+    platform.appFolder = getAppFolder();
+
+    make_folder(platform.appFolder);
+
+    platform.layout = tic_sys_layout_refresh();
+
+    // The window starts windowed, as the SDL build's does, and the window's
+    // own thread is where that is said.
+    android_windowed();
+    update_insets();
+
+    return app_desc();
+}
+
 #else
 
 #if defined(_WIN32)
@@ -1381,24 +1723,27 @@ static bool cli_requested(s32 argc, char** argv)
     return false;
 }
 
-// The console-only run: the studio's commands over the ticks, no window. False
-// when the studio says the flag was another option's value after all.
-static bool run_cli(void)
+// The console-only run: the studio's commands over the ticks, no window. A
+// negative result means the studio says the flag was another option's value
+// after all; otherwise it is the process status, set by the console's errors.
+static int run_cli(void)
 {
     Studio* studio = create_studio(1);
 
     if(!studio_config(studio)->cli)
     {
         studio_delete(studio);
-        return false;
+        return -1;
     }
 
     while(!studio_alive(studio))
         studio_tick(studio, platform.input);
 
+    const int status = studio_failed(studio) ? 1 : 0;
+
     studio_delete(studio);
 
-    return true;
+    return status;
 }
 
 #if defined(_WIN32)
@@ -1470,12 +1815,19 @@ int main(int argc, char* argv[])
     const bool command = command_requested(argc, argv);
 #endif
 
-    if(cli && run_cli())
-        return 0;
+    if(cli)
+    {
+        const int status = run_cli();
+
+        if(status >= 0)
+            return status;
+    }
 
 #if defined(_WIN32)
     win32_console_detach_if_gui(cli || command);
 #endif
+
+    platform.layout = tic_sys_layout_refresh();
 
     sapp_desc desc = app_desc();
     sapp_run(&desc);
@@ -1490,12 +1842,20 @@ int main(int argc, char* argv[])
 // The window's own state, and the console-only run has no window.
 void tic_sys_clipboard_set(const char* text)
 {
+#if defined(__ANDROID__)
+    if(platform.started)
+        android_clipboard_set(text);
+#else
     if(platform.started)
         sapp_set_clipboard_string(text);
+#endif
 }
 
 bool tic_sys_clipboard_has(void)
 {
+#if defined(__ANDROID__)
+    return platform.started && android_clipboard_has();
+#else
     const char* text = platform.started ? sapp_get_clipboard_string() : NULL;
 
 #if defined(__EMSCRIPTEN__)
@@ -1505,10 +1865,14 @@ bool tic_sys_clipboard_has(void)
 #endif
 
     return text && *text;
+#endif
 }
 
 char* tic_sys_clipboard_get(void)
 {
+#if defined(__ANDROID__)
+    return platform.started ? android_clipboard_get() : NULL;
+#else
     const char* text = platform.started ? sapp_get_clipboard_string() : NULL;
 
     if(!text)
@@ -1517,12 +1881,24 @@ char* tic_sys_clipboard_get(void)
     char* copy = malloc(strlen(text) + 1);
     strcpy(copy, text);
     return copy;
+#endif
 }
 
 void tic_sys_clipboard_free(const char* text)
 {
+#if defined(__ANDROID__)
+    android_clipboard_free((char*)text);
+#else
     free((void*)text);
+#endif
 }
+
+#if defined(__ANDROID__)
+void* tic_sys_java_vm(void)
+{
+    return android_java_vm();
+}
+#endif
 
 u64 tic_sys_counter_get(void)
 {
@@ -1578,7 +1954,7 @@ static void open_target(const char* target)
     (void)ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
 }
 
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 
 // The opener each desktop carries; both take one target.
 #if defined(__APPLE__)
@@ -1600,7 +1976,7 @@ static void open_target(const char* target)
 
 void tic_sys_open_path(const char* path)
 {
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     TIC_UNUSED(path);
 #else
     open_target(path);
@@ -1613,10 +1989,24 @@ void tic_sys_open_url(const char* url)
     // clang-format off
     EM_ASM({ window.open(UTF8ToString($0), '_blank'); }, url);
     // clang-format on
+#elif defined(__ANDROID__)
+    android_open_url(url);
 #else
     open_target(url);
 #endif
 }
+
+#if defined(__ANDROID__)
+bool tic_sys_add_file(void)
+{
+    return android_add_file();
+}
+
+bool tic_sys_get_file(const char* name, const void* data, s32 size)
+{
+    return android_get_file(name, data, (int)size);
+}
+#endif
 
 void tic_sys_preseed(void)
 {
@@ -1638,6 +2028,14 @@ bool tic_sys_keyboard_text(char* text)
                 return false;
 #endif
 
+#if defined(__ANDROID__)
+        // Android's key events carry no character; the held key is what the
+        // studio's fallback reads, as it does for the on-screen keyboard.
+        for(s32 i = tic_key_a; i <= tic_key_space; i++)
+            if(platform.keyboard.state[i])
+                return false;
+#endif
+
         // Text belongs to this layer: an empty queue is an empty answer, not a
         // reason to rebuild the character from the keys and lose the OS's case.
         *text = '\0';
@@ -1655,8 +2053,8 @@ void tic_sys_update_config(void)
 
 void tic_sys_default_mapping(tic_mapping* mapping)
 {
-    // sokol's key codes are physical positions, so the default keys are the
-    // positions themselves whatever the layout types on them.
+    // The keys are labels now: a default press is the key the layout prints
+    // that letter on, as the keyboard itself does.
     static const tic_key Keys[] =
         {
             tic_key_up,

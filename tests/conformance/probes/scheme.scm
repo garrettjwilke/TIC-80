@@ -50,12 +50,12 @@
   ))
 
 (probe "print/scale" (lambda ()
-  (t80::print "A" 5 5 15 false 2)
+  (t80::print "A" 5 5 15 #f 2)
   ))
 
 (probe "print/fixed" (lambda ()
-  (t80::print "ii" 0 0 15 true)
-  (t80::print "ww" 0 10 15 true)
+  (t80::print "ii" 0 0 15 #t)
+  (t80::print "ww" 0 10 15 #t)
   ))
 
 (probe "print/no-args" (lambda ()
@@ -168,6 +168,12 @@
 (probe "rect/missing-color" (lambda ()
   (t80::cls 0)
   (t80::rect 1 1 2 2)
+  (t80::pix 1 1)
+  ))
+
+(probe "rect/pattern" (lambda ()
+  (t80::cls 0)
+  (t80::rect 1 1 3 3 (+ 6 (* 8 256) (* 42405 65536)))
   (t80::pix 1 1)
   ))
 
@@ -534,6 +540,12 @@
   (t80::pix 239 135)
   ))
 
+(probe "paint/pattern" (lambda ()
+  (t80::cls 0)
+  (t80::paint 5 5 (+ 6 (* 8 256) (* 42405 65536)))
+  (t80::pix 0 0)
+  ))
+
 (probe "paint/missing-color" (lambda ()
   (t80::cls 0)
   (t80::paint 5 5)
@@ -637,7 +649,7 @@
   ))
 
 (probe "music/frame" (lambda ()
-  (t80::music 0 0 0 true false)
+  (t80::music 0 0 0 #t #f)
   ))
 
 ;; ---- fget
@@ -649,7 +661,7 @@
 ;; ---- fset
 
 (probe "fset/roundtrip" (lambda ()
-  (t80::fset 0 0 true)
+  (t80::fset 0 0 #t)
   (t80::fget 0 0)
   ))
 
@@ -833,7 +845,7 @@
   ))
 
 (probe "sync/mask" (lambda ()
-  (t80::sync 32767 0 false)
+  (t80::sync 32767 0 #f)
   ))
 
 ;; ---- exit

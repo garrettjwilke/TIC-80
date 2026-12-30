@@ -21,9 +21,13 @@
 // SOFTWARE.
 
 #include "config.h"
+#include "studio/paths.h"
 #include "fs.h"
 #include "cart.h"
+#include "tools.h"
 #include "ext/json.h"
+
+#include <stdio.h>
 
 #if defined(__EMSCRIPTEN__)
 #define DEFAULT_VSYNC 0
@@ -74,7 +78,7 @@ static void update(Config* config, const u8* buffer, s32 size)
     tic_cart_load(config->cart, buffer, size);
 
     readConfig(config);
-    studioConfigChanged(config->studio);
+    config->changed(config->host);
 }
 
 static void setDefault(Config* config)
@@ -104,6 +108,7 @@ static void setDefault(Config* config)
                 .tabMode = TAB_AUTO,
                 .tabSize = 1,
                 .musicTracker = false,
+                .spriteBpp = TIC_DEFAULT_BIT_DEPTH,
                 .codeShadow = true,
                 .codeStatusbar = true,
 #endif
@@ -154,7 +159,7 @@ static void saveConfigCart(Config* config)
     readConfig(config);
     saveConfig(config, true);
 
-    studioConfigChanged(config->studio);
+    config->changed(config->host);
 }
 
 // The options live next to the config of this build, not in the shared
@@ -176,7 +181,7 @@ static void loadOptions(Config* config)
     if(data) SCOPE(free(data))
         {
             string json;
-            snprintf(json.data, sizeof json, "%.*s", size, data);
+            snprintf(json.data, sizeof json, "%.*s", (int)size, data);
 
             if(json_parse(json.data, (s32)(strlen(json.data))))
             {
@@ -244,6 +249,13 @@ static void loadOptions(Config* config)
                 if(json_has("musicTracker", 0))
                     options->musicTracker = json_bool("musicTracker", 0);
 
+                if(json_has("spriteBpp", 0))
+                {
+                    const s32 bpp = json_int("spriteBpp", 0);
+                    if(bpp == tic_bpp_1 || bpp == tic_bpp_2 || bpp == tic_bpp_4)
+                        options->spriteBpp = (tic_bpp)bpp;
+                }
+
                 if(json_has("codeAltFont", 0))
                     options->codeAltFont = json_bool("codeAltFont", 0);
 
@@ -258,6 +270,9 @@ static void loadOptions(Config* config)
 
                 if(json_has("codeStatusbar", 0))
                     options->codeStatusbar = json_bool("codeStatusbar", 0);
+
+                if(json_has("codeMinimap", 0))
+                    options->codeMinimap = json_bool("codeMinimap", 0);
 
                 if(json_has("autohide", 0))
                     options->autohide = json_bool("autohide", 0);
@@ -309,11 +324,13 @@ static void saveOptions(Config* config)
             "\"tabMode\":%i, "
             "\"tabSize\":%i, "
             "\"musicTracker\":%s, "
+            "\"spriteBpp\":%i, "
             "\"codeAltFont\":%s, "
             "\"codeShadow\":%s, "
             "\"codeLineNumbers\":%s, "
             "\"codeSidebar\":%s, "
             "\"codeStatusbar\":%s, "
+            "\"codeMinimap\":%s, "
             "\"autohide\":%s, "
             "\"compactBar\":%s"
 #endif
@@ -327,7 +344,7 @@ static void saveOptions(Config* config)
 #if defined(BUILD_RENDER_CACHE)
             bool2str(options->drawCache),
 #endif
-            options->volume,
+            (int)options->volume,
 #if defined(BUILD_SURF)
             bool2str(options->autosave),
 #endif
@@ -337,13 +354,15 @@ static void saveOptions(Config* config)
             ,
             options->keybindMode,
             options->tabMode,
-            options->tabSize,
+            (int)options->tabSize,
             bool2str(options->musicTracker),
+            (int)options->spriteBpp,
             bool2str(options->codeAltFont),
             bool2str(options->codeShadow),
             bool2str(options->codeLineNumbers),
             bool2str(options->codeSidebar),
             bool2str(options->codeStatusbar),
+            bool2str(options->codeMinimap),
             bool2str(options->autohide),
             bool2str(options->compactBar)
 #endif
@@ -352,11 +371,12 @@ static void saveOptions(Config* config)
     tic_fs_saveroot(config->fs, OptionsJsonPath, buf, (s32)(strlen(buf)), true);
 }
 
-void initConfig(Config* config, Studio* studio, tic_fs* fs)
+void initConfig(Config* config, tic_mem* tic, struct tic_fs* fs, ConfigChanged changed, void* host)
 {
     *config = (Config){
-        .studio = studio,
-        .tic = getMemory(studio),
+        .host = host,
+        .changed = changed,
+        .tic = tic,
         .cart = realloc(config->cart, sizeof(tic_cartridge)),
         .saveConfigCart = saveConfigCart,
         .saveOptions = saveOptions,

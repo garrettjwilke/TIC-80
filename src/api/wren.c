@@ -26,6 +26,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <math.h>
 
 #include "tools.h"
 #include "wren.h"
@@ -79,12 +80,17 @@ static char const* tic_wren_api = "\n\
 class TIC {\n\
     foreign static btn()\n\
     foreign static btn(id)\n\
+    foreign static btnp()\n\
     foreign static btnp(id)\n\
     foreign static btnp(id, hold, period)\n\
+    foreign static btnr()\n\
     foreign static btnr(id)\n\
+    foreign static key()\n\
     foreign static key(id)\n\
+    foreign static keyp()\n\
     foreign static keyp(id)\n\
     foreign static keyp(id, hold, period)\n\
+    foreign static keyr()\n\
     foreign static keyr(id)\n\
     foreign static mouse()\n\
     foreign static font(text)\n\
@@ -186,6 +192,7 @@ class TIC {\n\
     foreign static sync(mask, bank, tocart)\n\
     foreign static reset()\n\
     foreign static exit()\n\
+    foreign static fft(start_freq)\n\
     foreign static fft(start_freq, end_freq)\n\
     foreign static vqt(bin)\n\
     foreign static vqts(bin)\n\
@@ -195,8 +202,11 @@ class TIC {\n\
     foreign static vqtsw(bin)\n\
     foreign static vqtrw(bin)\n\
     foreign static vqtrsw(bin)\n\
+    foreign static fftr(start_freq)\n\
     foreign static fftr(start_freq, end_freq)\n\
+    foreign static fftrs(start_freq)\n\
     foreign static fftrs(start_freq, end_freq)\n\
+    foreign static ffts(start_freq)\n\
     foreign static ffts(start_freq, end_freq)\n\
     foreign static map_width__\n\
     foreign static map_height__\n\
@@ -207,6 +217,7 @@ class TIC {\n\
     foreign static fget(index, flag)\n\
     foreign static fset(index, flag, val)\n\
     foreign static mgeti__(index)\n\
+    static print() { }\n\
     static print(v) { TIC.print__(v.toString, 0, 0, 15, false, 1, false) }\n\
     static print(v,x,y) { TIC.print__(v.toString, x, y, 15, false, 1, false) }\n\
     static print(v,x,y,color) { TIC.print__(v.toString, x, y, color, false, 1, false) }\n\
@@ -263,9 +274,37 @@ static inline void wrenError(WrenVM* vm, const char* msg)
     wrenAbortFiber(vm, 0);
 }
 
+static inline double getWrenDouble(WrenVM* vm, s32 index)
+{
+    if(wrenGetSlotType(vm, index) == WREN_TYPE_NUM)
+        return wrenGetSlotDouble(vm, index);
+
+    if(wrenGetSlotType(vm, index) == WREN_TYPE_STRING)
+    {
+        const char* text = wrenGetSlotString(vm, index);
+        char* end = NULL;
+        const double number = strtod(text, &end);
+
+        while(isspace((unsigned char)*end))
+            end++;
+
+        if(end != text && *end == '\0' && isfinite(number))
+            return number;
+    }
+
+    return 0;
+}
+
 static inline s32 getWrenNumber(WrenVM* vm, s32 index)
 {
-    return (s32)wrenGetSlotDouble(vm, index);
+    return (s32)getWrenDouble(vm, index);
+}
+
+// The packed fill color uses the whole 32-bit range; an s32 intermediate would
+// saturate where the value has the top bit set.
+static inline u32 getWrenColor(WrenVM* vm, s32 index)
+{
+    return (u32)(s64)getWrenDouble(vm, index);
 }
 
 static inline bool isNumber(WrenVM* vm, s32 index)
@@ -375,17 +414,17 @@ static void wren_btnp(WrenVM* vm)
 
     if(top == 1)
     {
-        wrenSetSlotBool(vm, 0, core->api.btnp(tic, -1, -1, -1));
+        wrenSetSlotDouble(vm, 0, core->api.btnp(tic, -1, -1, -1));
     }
     else if(top == 2)
     {
-        s32 index = getWrenNumber(vm, 1) & 0xf;
+        s32 index = getWrenNumber(vm, 1) & 0x1f;
 
         wrenSetSlotBool(vm, 0, core->api.btnp(tic, index, -1, -1));
     }
     else if(top == 4)
     {
-        s32 index = getWrenNumber(vm, 1) & 0xf;
+        s32 index = getWrenNumber(vm, 1) & 0x1f;
         u32 hold = getWrenNumber(vm, 2);
         u32 period = getWrenNumber(vm, 3);
 
@@ -846,6 +885,12 @@ static void wren_map(WrenVM* vm)
 
 static void wren_mset(WrenVM* vm)
 {
+    if(wrenGetSlotCount(vm) < 4)
+    {
+        wrenError(vm, "invalid params, mset(x, y, tile_id)\n");
+        return;
+    }
+
     s32 x = getWrenNumber(vm, 1);
     s32 y = getWrenNumber(vm, 2);
     u8 value = (u8)(getWrenNumber(vm, 3));
@@ -1055,12 +1100,12 @@ static void wren_line(WrenVM* vm)
     float y0 = (float)wrenGetSlotDouble(vm, 2);
     float x1 = (float)wrenGetSlotDouble(vm, 3);
     float y1 = (float)wrenGetSlotDouble(vm, 4);
-    s32 color = getWrenNumber(vm, 5);
+    u32 color = getWrenColor(vm, 5);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.line(tic, x0, y0, x1, y1, (u8)(color));
+    core->api.line(tic, x0, y0, x1, y1, (u32)(color));
 }
 
 static void wren_circ(WrenVM* vm)
@@ -1068,12 +1113,12 @@ static void wren_circ(WrenVM* vm)
     s32 x = getWrenNumber(vm, 1);
     s32 y = getWrenNumber(vm, 2);
     s32 radius = getWrenNumber(vm, 3);
-    s32 color = getWrenNumber(vm, 4);
+    u32 color = getWrenColor(vm, 4);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.circ(tic, x, y, radius, (u8)(color));
+    core->api.circ(tic, x, y, radius, (u32)(color));
 }
 
 static void wren_circb(WrenVM* vm)
@@ -1081,12 +1126,12 @@ static void wren_circb(WrenVM* vm)
     s32 x = getWrenNumber(vm, 1);
     s32 y = getWrenNumber(vm, 2);
     s32 radius = getWrenNumber(vm, 3);
-    s32 color = getWrenNumber(vm, 4);
+    u32 color = getWrenColor(vm, 4);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.circb(tic, x, y, radius, (u8)(color));
+    core->api.circb(tic, x, y, radius, (u32)(color));
 }
 
 static void wren_elli(WrenVM* vm)
@@ -1095,12 +1140,12 @@ static void wren_elli(WrenVM* vm)
     s32 y = getWrenNumber(vm, 2);
     s32 a = getWrenNumber(vm, 3);
     s32 b = getWrenNumber(vm, 4);
-    s32 color = getWrenNumber(vm, 5);
+    u32 color = getWrenColor(vm, 5);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.elli(tic, x, y, a, b, (u8)(color));
+    core->api.elli(tic, x, y, a, b, (u32)(color));
 }
 
 static void wren_ellib(WrenVM* vm)
@@ -1109,12 +1154,12 @@ static void wren_ellib(WrenVM* vm)
     s32 y = getWrenNumber(vm, 2);
     s32 a = getWrenNumber(vm, 3);
     s32 b = getWrenNumber(vm, 4);
-    s32 color = getWrenNumber(vm, 5);
+    u32 color = getWrenColor(vm, 5);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.ellib(tic, x, y, a, b, (u8)(color));
+    core->api.ellib(tic, x, y, a, b, (u32)(color));
 }
 
 static void wren_paint(WrenVM* vm)
@@ -1122,13 +1167,13 @@ static void wren_paint(WrenVM* vm)
     s32 top = wrenGetSlotCount(vm);
     s32 x = getWrenNumber(vm, 1);
     s32 y = getWrenNumber(vm, 2);
-    s32 color = getWrenNumber(vm, 3);
+    u32 color = getWrenColor(vm, 3);
     s32 bordercolor = top > 4 ? getWrenNumber(vm, 4) : -1;
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.paint(tic, x, y, (u8)(color), (u8)(bordercolor));
+    core->api.paint(tic, x, y, color, (u8)(bordercolor));
 }
 
 static void wren_rect(WrenVM* vm)
@@ -1137,12 +1182,12 @@ static void wren_rect(WrenVM* vm)
     s32 y = getWrenNumber(vm, 2);
     s32 w = getWrenNumber(vm, 3);
     s32 h = getWrenNumber(vm, 4);
-    s32 color = getWrenNumber(vm, 5);
+    u32 color = getWrenColor(vm, 5);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.rect(tic, x, y, w, h, (u8)(color));
+    core->api.rect(tic, x, y, w, h, (u32)(color));
 }
 
 static void wren_rectb(WrenVM* vm)
@@ -1151,12 +1196,12 @@ static void wren_rectb(WrenVM* vm)
     s32 y = getWrenNumber(vm, 2);
     s32 w = getWrenNumber(vm, 3);
     s32 h = getWrenNumber(vm, 4);
-    s32 color = getWrenNumber(vm, 5);
+    u32 color = getWrenColor(vm, 5);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.rectb(tic, x, y, w, h, (u8)(color));
+    core->api.rectb(tic, x, y, w, h, (u32)(color));
 }
 
 static void wren_rrect(WrenVM* vm)
@@ -1166,14 +1211,14 @@ static void wren_rrect(WrenVM* vm)
     s32 y = getWrenNumber(vm, 2);
     s32 w = getWrenNumber(vm, 3);
     s32 h = getWrenNumber(vm, 4);
-    s32 color = getWrenNumber(vm, 5);
+    u32 color = getWrenColor(vm, 5);
     s32 radius = top > 6 ? getWrenNumber(vm, 6) : -1;
     double exponent = top > 7 ? wrenGetSlotDouble(vm, 7) : 2;
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.rrect(tic, x, y, w, h, (u8)color, radius, (float)exponent);
+    core->api.rrect(tic, x, y, w, h, (u32)color, radius, (float)exponent);
 }
 
 static void wren_rrectb(WrenVM* vm)
@@ -1183,14 +1228,14 @@ static void wren_rrectb(WrenVM* vm)
     s32 y = getWrenNumber(vm, 2);
     s32 w = getWrenNumber(vm, 3);
     s32 h = getWrenNumber(vm, 4);
-    s32 color = getWrenNumber(vm, 5);
+    u32 color = getWrenColor(vm, 5);
     s32 radius = top > 6 ? getWrenNumber(vm, 6) : -1;
     double exponent = top > 7 ? wrenGetSlotDouble(vm, 7) : 2;
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.rrectb(tic, x, y, w, h, (u8)color, radius, (float)exponent);
+    core->api.rrectb(tic, x, y, w, h, (u32)color, radius, (float)exponent);
 }
 
 static void wren_tri(WrenVM* vm)
@@ -1202,12 +1247,12 @@ static void wren_tri(WrenVM* vm)
         pt[i] = (float)wrenGetSlotDouble(vm, i + 1);
     }
 
-    s32 color = getWrenNumber(vm, 7);
+    u32 color = getWrenColor(vm, 7);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.tri(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u8)(color));
+    core->api.tri(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u32)(color));
 }
 
 static void wren_trib(WrenVM* vm)
@@ -1219,12 +1264,12 @@ static void wren_trib(WrenVM* vm)
         pt[i] = (float)wrenGetSlotDouble(vm, i + 1);
     }
 
-    s32 color = getWrenNumber(vm, 7);
+    u32 color = getWrenColor(vm, 7);
 
     tic_core* core = getWrenCore(vm);
     tic_mem* tic = (tic_mem*)core;
 
-    core->api.trib(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u8)(color));
+    core->api.trib(tic, pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], (u32)(color));
 }
 
 static void wren_cls(WrenVM* vm)
@@ -1542,7 +1587,10 @@ static void wren_music(WrenVM* vm)
         }
     }
 
-    core->api.music(tic, track, frame, row, loop, sustain, tempo, speed);
+    core->api.music(tic, -1, 0, 0, false, false, -1, -1);
+
+    if(top > 1)
+        core->api.music(tic, track, frame, row, loop, sustain, tempo, speed);
 }
 
 static void wren_time(WrenVM* vm)
@@ -1892,12 +1940,17 @@ static WrenForeignMethodFn foreignTicMethods(const char* signature)
 {
     if(strcmp(signature, "static TIC.btn()") == 0) return wren_btn;
     if(strcmp(signature, "static TIC.btn(_)") == 0) return wren_btn;
+    if(strcmp(signature, "static TIC.btnp()") == 0) return wren_btnp;
     if(strcmp(signature, "static TIC.btnp(_)") == 0) return wren_btnp;
     if(strcmp(signature, "static TIC.btnp(_,_,_)") == 0) return wren_btnp;
+    if(strcmp(signature, "static TIC.btnr()") == 0) return wren_btnr;
     if(strcmp(signature, "static TIC.btnr(_)") == 0) return wren_btnr;
+    if(strcmp(signature, "static TIC.key()") == 0) return wren_key;
     if(strcmp(signature, "static TIC.key(_)") == 0) return wren_key;
+    if(strcmp(signature, "static TIC.keyp()") == 0) return wren_keyp;
     if(strcmp(signature, "static TIC.keyp(_)") == 0) return wren_keyp;
     if(strcmp(signature, "static TIC.keyp(_,_,_)") == 0) return wren_keyp;
+    if(strcmp(signature, "static TIC.keyr()") == 0) return wren_keyr;
     if(strcmp(signature, "static TIC.keyr(_)") == 0) return wren_keyr;
     if(strcmp(signature, "static TIC.mouse()") == 0) return wren_mouse;
 
@@ -2007,6 +2060,7 @@ static WrenForeignMethodFn foreignTicMethods(const char* signature)
     if(strcmp(signature, "static TIC.fget(_,_)") == 0) return wren_fget;
     if(strcmp(signature, "static TIC.fset(_,_,_)") == 0) return wren_fset;
 
+    if(strcmp(signature, "static TIC.fft(_)") == 0) return wren_fft;
     if(strcmp(signature, "static TIC.fft(_,_)") == 0) return wren_fft;
     if(strcmp(signature, "static TIC.vqt(_)") == 0) return wren_vqt;
     if(strcmp(signature, "static TIC.vqts(_)") == 0) return wren_vqts;
@@ -2016,8 +2070,11 @@ static WrenForeignMethodFn foreignTicMethods(const char* signature)
     if(strcmp(signature, "static TIC.vqtrs(_)") == 0) return wren_vqtrs;
     if(strcmp(signature, "static TIC.vqtrw(_)") == 0) return wren_vqtrw;
     if(strcmp(signature, "static TIC.vqtrsw(_)") == 0) return wren_vqtrsw;
+    if(strcmp(signature, "static TIC.fftr(_)") == 0) return wren_fftr;
     if(strcmp(signature, "static TIC.fftr(_,_)") == 0) return wren_fftr;
+    if(strcmp(signature, "static TIC.fftrs(_)") == 0) return wren_fftrs;
     if(strcmp(signature, "static TIC.fftrs(_,_)") == 0) return wren_fftrs;
+    if(strcmp(signature, "static TIC.ffts(_)") == 0) return wren_ffts;
     if(strcmp(signature, "static TIC.ffts(_,_)") == 0) return wren_ffts;
 
     // internal functions
@@ -2360,3 +2417,10 @@ TIC_EXPORT const tic_script EXPORT_SCRIPT(Wren) =
         .demo = {DemoRom, sizeof DemoRom, NULL},
         .mark = {MarkRom, sizeof MarkRom, "wrenmark.tic"},
 };
+
+#if !defined(TIC_RUNTIME_STATIC)
+
+#include "../../build/runtime_versions.h"
+TIC_EXPORT const char* SCRIPT_RUNTIME_VERSION = TIC_RUNTIME_VERSION_WREN;
+
+#endif

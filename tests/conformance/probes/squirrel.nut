@@ -180,6 +180,12 @@ probe("rect/missing-color", function() {
     pix(1, 1);
 });
 
+probe("rect/pattern", function() {
+    cls(0);
+    rect(1, 1, 3, 3, 6 + 8*256 + 42405*65536);
+    pix(1, 1);
+});
+
 // ---- rectb
 
 probe("rectb/border", function() {
@@ -541,6 +547,12 @@ probe("paint/fill", function() {
     paint(5, 5, 6);
     pix(0, 0);
     pix(239, 135);
+});
+
+probe("paint/pattern", function() {
+    cls(0);
+    paint(5, 5, 6 + 8*256 + 42405*65536);
+    pix(0, 0);
 });
 
 probe("paint/missing-color", function() {

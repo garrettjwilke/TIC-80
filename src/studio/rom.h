@@ -22,22 +22,42 @@
 
 #pragma once
 
-#include "system.h"
+#include "defines.h"
 #include "fs.h"
 #include "cart.h"
+#include "config.h"
 
 typedef struct
 {
     char name[TICNAME_MAX];
     char path[TICNAME_MAX];
+
+    // path is the process file the launch or a drop named, outside the mount;
+    // a bare save writes back to it.
+    bool launched;
 } CartName;
 
-CartName* studioCart(Studio* studio);
+// The cart service's inputs: the machine, the filesystem, the identity kept
+// for the loaded cart, the config and the host's notifications.
+typedef struct
+{
+    tic_mem* tic;
+    tic_fs* fs;
+    CartName* cart;
+    Config* config;
 
-void studioSetCartName(Studio* studio, const char* name, const char* path);
+    void* host;
+    void (*loaded)(void* host);
+    void (*saved)(void* host);
+} RomDeps;
 
-bool studioLoadCart(Studio* studio, const char* path);
-void studioReloadCart(Studio* studio);
-void studioLoadByHash(Studio* studio, const char* name, const char* hash, const char* section, fs_done_callback callback, void* data);
-CartSaveResult studioSaveCart(Studio* studio, const char* name);
-CartSaveResult studioAutoSave(Studio* studio);
+typedef void (*rom_save_done)(const char* name, fs_result result, void* data);
+
+void rom_set_cart_name(const RomDeps* deps, const char* name, const char* path);
+
+bool rom_load_bytes(const RomDeps* deps, const char* name, const void* bytes, s32 size);
+bool rom_load_cart(const RomDeps* deps, const char* path);
+void rom_load_cart_async(const RomDeps* deps, const char* path, s32 token, fs_done_cb done, void* data);
+void rom_reload_cart(const RomDeps* deps);
+void rom_save_cart(const RomDeps* deps, const char* name, rom_save_done done, void* data);
+void rom_autosave(const RomDeps* deps, rom_save_done done, void* data);

@@ -22,12 +22,13 @@
 
 #include "studiomenu.h"
 #include "config.h"
+#include "export.h"
 #include "rom.h"
-#include "editors/code.h"
-#include "editors/sprite.h"
-#include "editors/map.h"
-#include "editors/music.h"
-#include "editors/sfx.h"
+#include "editors/code/code.h"
+#include "editors/sprite/sprite.h"
+#include "editors/map/map.h"
+#include "editors/music/music.h"
+#include "editors/sfx/sfx.h"
 #include "screens/console.h"
 
 #include <ctype.h>
@@ -123,6 +124,8 @@ enum
     CodeActionLineNumbers,
     CodeActionSidebar,
     CodeActionStatusbar,
+    CodeActionMinimap,
+    CodeActionPicker,
 };
 
 enum
@@ -197,13 +200,12 @@ enum
 };
 
 // clang-format off
+#if defined(TIC80_PRO)
 enum
 {
-#define EXPORT_ENUM(name, label) Export_##name,
-    EXPORT_CMD_LIST(EXPORT_ENUM)
-#undef EXPORT_ENUM
-    ExportActionAlone,
+    ExportActionAlone = Export_Count,
 };
+#endif
 // clang-format on
 
 enum
@@ -244,6 +246,8 @@ static void menubarCodeAction(void* data, s32 id)
         case CodeActionLineNumbers: studioCodeViewToggle(studio, CodeViewLineNumbers); break;
         case CodeActionSidebar: studioCodeViewToggle(studio, CodeViewSidebar); break;
         case CodeActionStatusbar: studioCodeViewToggle(studio, CodeViewStatusbar); break;
+        case CodeActionMinimap: studioCodeViewToggle(studio, CodeViewMinimap); break;
+        case CodeActionPicker: codePicker(code); break;
     }
 }
 
@@ -285,6 +289,7 @@ static void menubarSpriteAction(void* data, s32 id)
     if(preset >= 0)
     {
         memcpy(getBankPalette(studio, sprite->palette.vbank1), &PalettePresets[preset].palette, sizeof(tic_palette));
+        spritePaletteChanged(sprite);
         return;
     }
 
@@ -328,6 +333,9 @@ static void menubarSpriteAction(void* data, s32 id)
         case SpriteActionPage4: spriteSelectPage(sprite, 3); break;
 
         case SpriteActionFlags:
+            if(sprite->blit.mode != tic_bpp_4)
+                break;
+
             sprite->flags.show = !sprite->flags.show;
 
             if(!sprite->flags.show)
@@ -398,185 +406,33 @@ static void menubarMusicAction(void* data, s32 id)
 static bool ExportAlone;
 #endif
 
-static const char* const ExportTypes[] =
-    {
-#define EXPORT_TYPE(name, label) #name,
-        EXPORT_CMD_LIST(EXPORT_TYPE)
-#undef EXPORT_TYPE
-};
-
-static const char* exportSuffix(Studio* studio, s32 id, char* buffer, s32 size)
-{
-    switch(id)
-    {
-        case Export_win: return "-win";
-        case Export_linux: return "-linux";
-        case Export_linuxarm: return "-linuxarm";
-        case Export_mac: return "-macos";
-        case Export_macintel: return "-macintel";
-        case Export_html: return "-html";
-        case Export_tiles: return "-tiles";
-        case Export_sprites: return "-sprites";
-        case Export_map: return "-map";
-        case Export_mapimg: return "-map";
-        case Export_screen: return "-screen";
-
-        case Export_sfx:
-        {
-            Sfx* sfx = studiomenu_editor(studio, TIC_SFX_MODE);
-
-            snprintf(buffer, size, "-sfx-%02i", sfx ? sfx->index : 0);
-            return buffer;
-        }
-
-        case Export_music:
-        {
-            Music* music = studiomenu_editor(studio, TIC_MUSIC_MODE);
-
-            snprintf(buffer, size, "-music-%02i", music ? music->track : 0);
-            return buffer;
-        }
-
-        default:
-            return "";
-    }
-}
-
-#if defined(TIC80_PRO)
-static s32 exportBank(Studio* studio, s32 id)
-{
-    switch(id)
-    {
-        case Export_tiles:
-        case Export_sprites:
-            return studiomenu_editor_bank(studio, TIC_SPRITE_MODE);
-
-        case Export_map:
-        case Export_mapimg:
-        case Export_screen:
-            return studiomenu_editor_bank(studio, TIC_MAP_MODE);
-
-        case Export_music:
-            return studiomenu_editor_bank(studio, TIC_MUSIC_MODE);
-
-        default:
-            return 0;
-    }
-}
-#endif
-
-static s32 exportIndex(Studio* studio, s32 id)
-{
-    switch(id)
-    {
-        case Export_sfx:
-        {
-            Sfx* sfx = studiomenu_editor(studio, TIC_SFX_MODE);
-            return sfx ? sfx->index : 0;
-        }
-
-        case Export_music:
-        {
-            Music* music = studiomenu_editor(studio, TIC_MUSIC_MODE);
-            return music ? music->track : 0;
-        }
-
-        default:
-            return -1;
-    }
-}
-
-static s32 exportVbank(Studio* studio)
-{
-    Sprite* sprite = studiomenu_editor(studio, TIC_SPRITE_MODE);
-
-    return sprite && sprite->palette.vbank1 ? 1 : 0;
-}
-
 static void menubarExport(void* data, s32 id)
 {
     StudioMenuContext* ctx = data;
     Studio* studio = ctx->studio;
 
-    if(id < 0 || id >= (s32)COUNT_OF(ExportTypes))
-        return;
+    Sfx* sfx = studiomenu_editor(studio, TIC_SFX_MODE);
+    Music* music = studiomenu_editor(studio, TIC_MUSIC_MODE);
+    Sprite* sprite = studiomenu_editor(studio, TIC_SPRITE_MODE);
 
-    char suffix[16];
-    char filename[TICNAME_MAX + 16];
-
-    if(id == Export_help)
-        snprintf(filename, sizeof filename, "tic80-help");
-    else
-    {
-        const CartName* cart = studioCart(studio);
-        const char* base = cart->name[0] && !strchr(cart->name, ' ') ? cart->name : "game";
-
-        snprintf(filename, sizeof filename, "%s%s", base, exportSuffix(studio, id, suffix, sizeof suffix));
-    }
+    const ExportState state =
+        {
+            .cartName = studioCart(studio)->name,
+            .sfx = sfx ? sfx->index : 0,
+            .music = music ? music->track : 0,
+            .spriteVbank1 = sprite && sprite->palette.vbank1,
+#if defined(TIC80_PRO)
+            .alone = ExportAlone,
+            .spriteBank = studiomenu_editor_bank(studio, TIC_SPRITE_MODE),
+            .mapBank = studiomenu_editor_bank(studio, TIC_MAP_MODE),
+            .musicBank = studiomenu_editor_bank(studio, TIC_MUSIC_MODE),
+#endif
+        };
 
     char command[TICNAME_MAX + 64];
-    s32 length = snprintf(command, sizeof command, "export %s %s", ExportTypes[id], filename);
 
-    if(length < 0 || (size_t)length >= sizeof command)
-        return;
-
-    switch(id)
-    {
-        case Export_tiles:
-        case Export_sprites:
-        case Export_map:
-        case Export_mapimg:
-#if defined(TIC80_PRO)
-            length += snprintf(command + length, sizeof command - (size_t)length,
-                               " bank=%i", exportBank(studio, id));
-#endif
-            break;
-
-        case Export_screen:
-#if defined(TIC80_PRO)
-            length += snprintf(command + length, sizeof command - (size_t)length,
-                               " bank=%i", exportBank(studio, id));
-#endif
-            length += snprintf(command + length, sizeof command - (size_t)length,
-                               " vbank=%i", exportVbank(studio));
-            break;
-
-        case Export_sfx:
-            length += snprintf(command + length, sizeof command - (size_t)length,
-                               " id=%i", exportIndex(studio, id));
-            break;
-
-        case Export_music:
-            length += snprintf(command + length, sizeof command - (size_t)length,
-                               " id=%i", exportIndex(studio, id));
-#if defined(TIC80_PRO)
-            length += snprintf(command + length, sizeof command - (size_t)length,
-                               " bank=%i", exportBank(studio, id));
-#endif
-            break;
-
-        default:
-            break;
-    }
-
-#if defined(TIC80_PRO)
-    if(ExportAlone)
-        switch(id)
-        {
-            case Export_win:
-            case Export_linux:
-            case Export_linuxarm:
-            case Export_mac:
-            case Export_macintel:
-                snprintf(command + length, sizeof command - (size_t)length, " alone=1");
-                break;
-
-            default:
-                break;
-        }
-#endif
-
-    studiomenu_command(studio, command);
+    if(export_command(command, sizeof command, id, &state))
+        studiomenu_command(studio, command);
 }
 
 #if defined(TIC80_PRO)
@@ -855,7 +711,9 @@ static MenuBarItem MenubarOptions[] =
 #if defined(CRT_SHADER_SUPPORT)
         MENU_TOGGLE("CRT MONITOR", "F6", menubarOption, OptionCrt),
 #endif
+#if !defined(__ANDROID__)
         MENU_TOGGLE("FULLSCREEN", "F11", menubarOption, OptionFullscreen),
+#endif
         MENU_TOGGLE("INTEGER SCALE", NULL, menubarOption, OptionIntegerScale),
         MENU_TOGGLE("AUTOHIDE MENU", NULL, menubarOption, OptionAutohide),
         MENU_TOGGLE("COMPACT BAR", NULL, menubarOption, OptionCompact),
@@ -896,12 +754,14 @@ static MenuBarItem MenubarCodeApp[] =
         MENU_ITEM_ICON("GOTO", "CTRL+G", menubarCodeAction, CodeActionGoto, tic_icon_goto),
         MENU_ITEM_ICON("BOOKMARKS", "CTRL+B", menubarCodeAction, CodeActionBookmarks, tic_icon_bookmark),
         MENU_ITEM_ICON("OUTLINE", "CTRL+O", menubarCodeAction, CodeActionOutline, tic_icon_outline),
+        MENU_ITEM("CHARMAP", "ALT+C", menubarCodeAction, CodeActionPicker),
         MENU_SEPARATOR,
         MENU_TOGGLE("TINY FONT", "ALT+F", menubarCodeAction, CodeActionFont),
         MENU_TOGGLE_ICON("SHADOW", "ALT+S", menubarCodeAction, CodeActionShadow, tic_icon_shadow),
         MENU_TOGGLE_ICON("LINES", "ALT+L", menubarCodeAction, CodeActionLineNumbers, tic_icon_line_numbers),
         MENU_TOGGLE("SIDEBAR", NULL, menubarCodeAction, CodeActionSidebar),
         MENU_TOGGLE("STATUSBAR", NULL, menubarCodeAction, CodeActionStatusbar),
+        MENU_TOGGLE("MINIMAP", NULL, menubarCodeAction, CodeActionMinimap),
         MENU_SEPARATOR,
         MENU_SUBMENU("OPTIONS", &MenubarEditorMenu),
 };
@@ -911,7 +771,7 @@ static MenuBarItem MenubarPalette[] =
         MENU_TOGGLE("VBANK0", NULL, menubarSpriteAction, SpriteActionVbank0),
         MENU_TOGGLE("VBANK1", NULL, menubarSpriteAction, SpriteActionVbank1),
         MENU_SEPARATOR,
-        MENU_TOGGLE("EDIT", NULL, menubarSpriteAction, SpriteActionPalette),
+        MENU_TOGGLE_ICON("COLORS", NULL, menubarSpriteAction, SpriteActionPalette, tic_icon_palette),
         MENU_SEPARATOR,
         MENU_TOGGLE("SWEETIE 16", NULL, menubarSpriteAction, SpriteActionPalettePreset + 0),
         MENU_TOGGLE("PICO-8", NULL, menubarSpriteAction, SpriteActionPalettePreset + 1),
@@ -942,8 +802,8 @@ static MenuBarItem MenubarBrushSize[] =
         MENU_TOGGLE("3x3", NULL, menubarSpriteAction, SpriteActionBrush3),
         MENU_TOGGLE("4x4", NULL, menubarSpriteAction, SpriteActionBrush4),
         MENU_SEPARATOR,
-        MENU_TOGGLE("HORZ SYMM", "H", menubarSpriteAction, SpriteActionSymmetryHorz),
-        MENU_TOGGLE("VERT SYMM", "V", menubarSpriteAction, SpriteActionSymmetryVert),
+        MENU_TOGGLE("SYM H", "H", menubarSpriteAction, SpriteActionSymmetryHorz),
+        MENU_TOGGLE("SYM V", "V", menubarSpriteAction, SpriteActionSymmetryVert),
 };
 
 static const MenuBarCategory MenubarBrushSizeMenu = MENU_CATEGORY("BRUSH", MenubarBrushSize);
@@ -973,6 +833,8 @@ static MenuBarItem MenubarSpriteTools[] =
         MENU_ITEM_ICON("FLIP VERT", "6", menubarSpriteAction, SpriteActionFlipVert, tic_icon_tinyflipvert),
         MENU_ITEM_ICON("ROTATE", "7", menubarSpriteAction, SpriteActionRotate, tic_icon_tinyrotate),
         MENU_ITEM_ICON("ERASE", "8", menubarSpriteAction, SpriteActionErase, tic_icon_tinyerase),
+        MENU_SEPARATOR,
+        MENU_TOGGLE("FLAGS", NULL, menubarSpriteAction, SpriteActionFlags),
 };
 
 static const MenuBarCategory MenubarSpriteToolsMenu = MENU_CATEGORY("TOOLS", MenubarSpriteTools);
@@ -984,8 +846,6 @@ static MenuBarItem MenubarSpriteApp[] =
         MENU_SEPARATOR,
         MENU_SUBMENU("TOOLS", &MenubarSpriteToolsMenu),
         MENU_SUBMENU("TILESET", &MenubarSpriteTilesetMenu),
-        MENU_SEPARATOR,
-        MENU_TOGGLE("FLAGS", NULL, menubarSpriteAction, SpriteActionFlags),
         MENU_SEPARATOR,
         MENU_SUBMENU("PALETTE", &MenubarPaletteMenu),
         MENU_SUBMENU("CANVAS", &MenubarCanvasSizeMenu),
@@ -1076,12 +936,15 @@ static const MenuBarItem* const MenubarCodePins[] =
     {
         EDIT_PINS & MenubarCodeApp[0], // FIND
         &MenubarCodeApp[1],            // GOTO
+        &MenubarCodeApp[2],            // BOOKMARKS
+        &MenubarCodeApp[3],            // OUTLINE
 };
 
 static const MenuBarItem* const MenubarSpritePins[] =
     {
         EDIT_PINS & MenubarSpriteApp[0], // TILES
         &MenubarSpriteApp[1],            // SPRITES
+        &MenubarPalette[3],              // PALETTE/EDIT
 };
 
 static const MenuBarItem* const MenubarMapPins[] =
@@ -1093,12 +956,11 @@ static const MenuBarItem* const MenubarMapPins[] =
         &MenubarMapApp[9],            // SHOW TILES
 };
 
-// LOOP stays in the menu: a session preference, not a transport action.
+// PIANO, TRACKER and LOOP stay in the menu: the compact bar carries the
+// transport.
 static const MenuBarItem* const MenubarMusicPins[] =
     {
-        EDIT_PINS & MenubarMusicApp[0], // PIANO
-        &MenubarMusicApp[1],            // TRACKER
-        &MenubarMusicApp[9],            // PLAY TRACK
+        EDIT_PINS & MenubarMusicApp[9], // PLAY TRACK
         &MenubarMusicApp[10],           // RESET TRACK
         &MenubarMusicApp[11],           // STOP
 };
@@ -1258,6 +1120,10 @@ void studiomenu_sync(Studio* studio, Menubar* bar, EditorMode mode, const Editor
     // RESUME only means something while a paused run is still in the core.
     menubarEnable(MenubarTic, COUNT_OF(MenubarTic), MenuActionResume, studio_run_paused(studio));
 
+    // SAVE writes the cart under the name it holds; without one there is no
+    // file to write.
+    menubarEnable(MenubarTic, COUNT_OF(MenubarTic), MenuActionSave, studioCart(studio)->name[0] != '\0');
+
     // The home stop carries the TIC-80 mark in both layouts; compact draws the
     // icon alone, full keeps the title beside it.
     for(s32 i = 0; i < COUNT_OF(MenubarCategories); i++)
@@ -1351,9 +1217,10 @@ void studiomenu_sync_editor(Studio* studio, Menubar* bar, EditorMode mode, void*
 
             menubarCheck(MenubarCodeApp, COUNT_OF(MenubarCodeApp), CodeActionFont, code->altFont);
             menubarCheck(MenubarCodeApp, COUNT_OF(MenubarCodeApp), CodeActionShadow, code->shadowText);
-            menubarCheck(MenubarCodeApp, COUNT_OF(MenubarCodeApp), CodeActionLineNumbers, code->lineNumbers && code->showGutter);
+            menubarCheck(MenubarCodeApp, COUNT_OF(MenubarCodeApp), CodeActionLineNumbers, code->lineNumbers);
             menubarCheck(MenubarCodeApp, COUNT_OF(MenubarCodeApp), CodeActionSidebar, code->showGutter);
             menubarCheck(MenubarCodeApp, COUNT_OF(MenubarCodeApp), CodeActionStatusbar, code->showStatusbar);
+            menubarCheck(MenubarCodeApp, COUNT_OF(MenubarCodeApp), CodeActionMinimap, code->showMinimap);
 
             items = MenubarCodeApp;
             count = COUNT_OF(MenubarCodeApp);
@@ -1380,7 +1247,8 @@ void studiomenu_sync_editor(Studio* studio, Menubar* bar, EditorMode mode, void*
 
             menubarCheck(MenubarSpriteApp, COUNT_OF(MenubarSpriteApp), SpriteActionTiles, sprite->blit.bank == 0);
             menubarCheck(MenubarSpriteApp, COUNT_OF(MenubarSpriteApp), SpriteActionSprites, sprite->blit.bank == 1);
-            menubarCheck(MenubarSpriteApp, COUNT_OF(MenubarSpriteApp), SpriteActionFlags, sprite->flags.show);
+            menubarCheck(MenubarSpriteTools, COUNT_OF(MenubarSpriteTools), SpriteActionFlags, sprite->flags.show);
+            menubarEnable(MenubarSpriteTools, COUNT_OF(MenubarSpriteTools), SpriteActionFlags, sprite->blit.mode == tic_bpp_4);
 
             menubarCheck(MenubarSpriteTools, COUNT_OF(MenubarSpriteTools), SpriteActionDraw, sprite->mode == SPRITE_DRAW_MODE);
             menubarCheck(MenubarSpriteTools, COUNT_OF(MenubarSpriteTools), SpriteActionPick, sprite->mode == SPRITE_PICK_MODE);
@@ -1439,7 +1307,7 @@ void studiomenu_sync_editor(Studio* studio, Menubar* bar, EditorMode mode, void*
 
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionGrid, map->canvas.grid);
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionRandom, map->canvas.random);
-            menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionTileset, map->anim.pos.sheet >= 0);
+            menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionTileset, map->anim.pos.sheet <= 0);
 
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionDraw, map->mode == MAP_DRAW_MODE);
             menubarCheck(MenubarMapApp, COUNT_OF(MenubarMapApp), MapActionDrag, map->mode == MAP_DRAG_MODE);

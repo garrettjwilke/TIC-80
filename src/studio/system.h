@@ -68,22 +68,22 @@ extern "C"
     void tic_sys_title(const char* title);
     void tic_sys_open_path(const char* path);
     void tic_sys_open_url(const char* path);
+
+#if defined(__ANDROID__) && defined(BUILD_SOKOL)
+    // The system picker and the public Downloads folder, for `add` and `get`.
+    bool tic_sys_add_file();
+    bool tic_sys_get_file(const char* name, const void* data, s32 size);
+#endif
+
     void tic_sys_preseed();
     bool tic_sys_keyboard_text(char* text);
     void tic_sys_update_config();
     void tic_sys_default_mapping(tic_mapping* mapping);
 
-    // clang-format off
-#define CODE_COLORS_LIST(macro) \
-    macro(BG)       \
-    macro(FG)       \
-    macro(STRING)   \
-    macro(NUMBER)   \
-    macro(KEYWORD)  \
-    macro(API)      \
-    macro(COMMENT)  \
-    macro(SIGN)
-    // clang-format on
+#if defined(__TIC_ANDROID__)
+    // The JavaVM naett needs; the layer knows where it comes from.
+    void* tic_sys_java_vm(void);
+#endif
 
     enum KeybindMode
     {
@@ -158,6 +158,10 @@ extern "C"
             // The music editor's tab, saved as the menubar switches it.
             bool musicTracker;
 
+            // The sprite editor's starting bit depth, saved as the editor
+            // toggles it.
+            tic_bpp spriteBpp;
+
             // The code editor's view and the bar's autohide, saved as the
             // menubar toggles change.
             bool codeAltFont;
@@ -165,6 +169,7 @@ extern "C"
             bool codeLineNumbers;
             bool codeSidebar;
             bool codeStatusbar;
+            bool codeMinimap;
             bool autohide;
             bool compactBar;
 #endif
@@ -183,14 +188,18 @@ extern "C"
 
     typedef struct Studio Studio;
 
-    void setJustSwitchedToCodeMode(Studio* studio, bool value);
-    bool hasJustSwitchedToCodeMode(Studio* studio);
     const tic_mem* studio_mem(Studio* studio);
     void studio_tick(Studio* studio, tic80_input input);
+    // The host's full key state for the tick; NULL reverts to the four keys
+    // the machine's RAM buffer carries.
+    void studio_keyboard_state(Studio* studio, const bool* state);
     void studio_sound(Studio* studio);
     void studio_load(Studio* studio, const char* file);
     void studio_keymapchanged(Studio* studio, tic_layout keyboardLayout);
+    // A pad came or went; the studio puts it on its message bar.
+    void studio_gamepad(Studio* studio, bool connected);
     bool studio_alive(Studio* studio);
+    bool studio_failed(Studio* studio);
     void studio_exit(Studio* studio);
     void studio_delete(Studio* studio);
     const StudioConfig* studio_config(const Studio* studio);

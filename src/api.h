@@ -135,6 +135,35 @@ enum
         "for example, to manipulate the palette.")
 // clang-format on
 
+// Shared help for the primitives whose color word can carry a fill pattern:
+// c1 | c2 << 8 | pattern << 16. The text lives once, in the Fill patterns
+// topic; each primitive points at it.
+#define TIC_API_FILL_REF \
+    "\nThe color may carry a fill pattern; see $FILL_PATTERNS$."
+
+#define TIC_API_FILL_HELP                                                                                      \
+    "The color may pack a fill pattern: `c1 + c2*256 + pattern*65536`. `pattern` is a 4x4 bitmap of the\n"     \
+    "screen (bit n = (y&3)*4 + (x&3), bit 0 at the top left); a set bit draws `c1`, a clear bit draws `c2`,\n" \
+    "and `c2 = 255` leaves the screen unchanged. `pattern = 0` draws solid `c1`."
+
+// Ordered-dither masks by coverage. Each consumer renders its own table.
+#define TIC_API_FILL_MASKS(macro)                                                \
+    macro("1/16", "0x0001")                                                      \
+        macro("2/16", "0x0401")                                                  \
+            macro("3/16", "0x0405")                                              \
+                macro("4/16", "0x0505")                                          \
+                    macro("5/16", "0x0525")                                      \
+                        macro("6/16", "0x8525")                                  \
+                            macro("7/16", "0x85A5")                              \
+                                macro("8/16", "0xA5A5")                          \
+                                    macro("9/16", "0xA5A7")                      \
+                                        macro("10/16", "0xADA7")                 \
+                                            macro("11/16", "0xADAF")             \
+                                                macro("12/16", "0xAFAF")         \
+                                                    macro("13/16", "0xAFBF")     \
+                                                        macro("14/16", "0xEFBF") \
+                                                            macro("15/16", "0xEFFF")
+
 // API DEFINITION TABLE
 //  macro
 //  (
@@ -157,6 +186,10 @@ enum
         "will be printed in a `box` of the same size, "                                                                 \
         "so the character `i` will occupy the same width as the character `w` for example.\n"                           \
         "When fixed width is false, there will be a single space between each character.\n"                             \
+        "The text is UTF-8, one glyph per code point. ASCII is itself; the 160-glyph game collection draws from "       \
+        "its characters (box drawing, blocks, arrows, shapes, game icons and math), and a character the font lacks "     \
+        "draws `?`. `\\n` starts a line, `\\t` advances a blank cell and the other control characters are skipped. "    \
+        "Draw box and block glyphs with fixed=true so they join.\n"                                                     \
         "\nTips:\n"                                                                                                     \
         "- To use a custom rastered font, check out `font()`.\n"                                                        \
         "- To print to the console, check out `trace()`.",                                                              \
@@ -196,36 +229,39 @@ enum
     macro(line,                                                                                                         \
         "line(x0 y0 x1 y1 color)",                                                                                      \
                                                                                                                         \
-        "Draws a straight line from point (x0,y0) to point (x1,y1) in the specified color.",                            \
+        "Draws a straight line from point (x0,y0) to point (x1,y1) in the specified color."                             \
+        TIC_API_FILL_REF,                                                                                               \
         5,                                                                                                              \
         5,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, float x1, float y1, float x2, float y2, u8 color)                                                     \
+        tic_mem*, float x1, float y1, float x2, float y2, u32 color)                                                    \
                                                                                                                         \
                                                                                                                         \
     macro(rect,                                                                                                         \
         "rect(x y w h color)",                                                                                          \
                                                                                                                         \
         "This function draws a filled rectangle of the desired size and color at the specified position.\n"             \
-        "If you only need to draw the the border or outline of a rectangle (ie not filled) see `rectb()`.",             \
+        "If you only need to draw the the border or outline of a rectangle (ie not filled) see `rectb()`."              \
+        TIC_API_FILL_REF,                                                                                               \
         5,                                                                                                              \
         5,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 width, s32 height, u8 color)                                                        \
+        tic_mem*, s32 x, s32 y, s32 width, s32 height, u32 color)                                                       \
                                                                                                                         \
                                                                                                                         \
     macro(rectb,                                                                                                        \
         "rectb(x y w h color)",                                                                                         \
                                                                                                                         \
         "This function draws a one pixel thick rectangle border at the position requested.\n"                           \
-        "If you need to fill the rectangle with a color, see `rect()` instead.",                                        \
+        "If you need to fill the rectangle with a color, see `rect()` instead."                                         \
+        TIC_API_FILL_REF,                                                                                               \
         5,                                                                                                              \
         5,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 width, s32 height, u8 color)                                                        \
+        tic_mem*, s32 x, s32 y, s32 width, s32 height, u32 color)                                                       \
                                                                                                                         \
                                                                                                                         \
     macro(rrect,                                                                                                        \
@@ -233,24 +269,26 @@ enum
                                                                                                                         \
         "This function draws a filled rounded rectangle of the desired size, color, and radius "                        \
         "at the specified position.\n"                                                                                  \
-        "If you only need to draw the the border or outline of a rounded rectangle (ie not filled) see `rrectb()`.",    \
+        "If you only need to draw the the border or outline of a rounded rectangle (ie not filled) see `rrectb()`."     \
+        TIC_API_FILL_REF,                                                                                               \
         7,                                                                                                              \
         5,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 width, s32 height, u8 color, s32 radius, float exponent)                            \
+        tic_mem*, s32 x, s32 y, s32 width, s32 height, u32 color, s32 radius, float exponent)                           \
                                                                                                                         \
                                                                                                                         \
     macro(rrectb,                                                                                                       \
         "rrectb(x y w h color radius=-1 exponent=2)",                                                                      \
                                                                                                                         \
         "This function draws a one pixel thick rounded rectangle border at the position requested.\n"                   \
-        "If you need to fill the rounded rectangle with a color, see `rrect()` instead.",                               \
+        "If you need to fill the rounded rectangle with a color, see `rrect()` instead."                                \
+        TIC_API_FILL_REF,                                                                                               \
         7,                                                                                                              \
         5,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 width, s32 height, u8 color, s32 radius, float exponent)                            \
+        tic_mem*, s32 x, s32 y, s32 width, s32 height, u32 color, s32 radius, float exponent)                           \
                                                                                                                         \
                                                                                                                         \
     macro(spr,                                                                                                          \
@@ -619,6 +657,8 @@ enum
         "font(text x y chromakey char_width char_height fixed=false scale=1 alt=false) -> width",                       \
                                                                                                                         \
         "Print string with font defined in foreground sprites.\n"                                                       \
+        "The text is a byte string of sprite indices; alt adds 128. In JS and Python, `\\xNN` addresses byte NN; "      \
+        "characters above U+00FF pass as their UTF-8 bytes.\n"                                                           \
         "To simply print to the screen, check out `print()`.\n"                                                         \
         "To print to the console, check out `trace()`.",                                                                \
         9,                                                                                                              \
@@ -645,81 +685,88 @@ enum
         "circ(x y radius color)",                                                                                       \
                                                                                                                         \
         "This function draws a filled circle of the desired radius and color with its center at x, y.\n"                \
-        "It uses the Bresenham algorithm.",                                                                             \
+        "It uses the Bresenham algorithm."                                                                              \
+        TIC_API_FILL_REF,                                                                                               \
         4,                                                                                                              \
         4,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 radius, u8 color)                                                                   \
+        tic_mem*, s32 x, s32 y, s32 radius, u32 color)                                                                  \
                                                                                                                         \
                                                                                                                         \
     macro(circb,                                                                                                        \
         "circb(x y radius color)",                                                                                      \
                                                                                                                         \
         "Draws the circumference of a circle with its center at x, y using the radius and color requested.\n"           \
-        "It uses the Bresenham algorithm.",                                                                             \
+        "It uses the Bresenham algorithm."                                                                              \
+        TIC_API_FILL_REF,                                                                                               \
         4,                                                                                                              \
         4,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 radius, u8 color)                                                                   \
+        tic_mem*, s32 x, s32 y, s32 radius, u32 color)                                                                  \
                                                                                                                         \
                                                                                                                         \
     macro(elli,                                                                                                         \
         "elli(x y a b color)",                                                                                          \
                                                                                                                         \
         "This function draws a filled ellipse of the desired a, b radiuses and color with its center at x, y.\n"        \
-        "It uses the Bresenham algorithm.",                                                                             \
+        "It uses the Bresenham algorithm."                                                                              \
+        TIC_API_FILL_REF,                                                                                               \
         5,                                                                                                              \
         5,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 a, s32 b, u8 color)                                                                 \
+        tic_mem*, s32 x, s32 y, s32 a, s32 b, u32 color)                                                                \
                                                                                                                         \
                                                                                                                         \
     macro(ellib,                                                                                                        \
         "ellib(x y a b color)",                                                                                         \
                                                                                                                         \
         "This function draws an ellipse border with the desired radiuses a b and color with its center at x, y.\n"      \
-        "It uses the Bresenham algorithm.",                                                                             \
+        "It uses the Bresenham algorithm."                                                                              \
+        TIC_API_FILL_REF,                                                                                               \
         5,                                                                                                              \
         5,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, s32 a, s32 b, u8 color)                                                                 \
+        tic_mem*, s32 x, s32 y, s32 a, s32 b, u32 color)                                                                \
                                                                                                                         \
                                                                                                                         \
     macro(paint,                                                                                                        \
         "paint(x y color bordercolor=-1)",                                                                              \
                                                                                                                         \
         "This function fills a contiguous area with a new color.\n"                                                     \
-        "If bordercolor is given fill will extend to color boundary.",                                                  \
+        "If bordercolor is given fill will extend to color boundary."                                                   \
+        TIC_API_FILL_REF,                                                                                               \
         4,                                                                                                              \
         3,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, s32 x, s32 y, u8 color, u8 bordercolor)                                                               \
+        tic_mem*, s32 x, s32 y, u32 color, u8 bordercolor)                                                              \
                                                                                                                         \
                                                                                                                         \
     macro(tri,                                                                                                          \
         "tri(x1 y1 x2 y2 x3 y3 color)",                                                                                 \
                                                                                                                         \
-        "This function draws a triangle filled with color, using the supplied vertices.",                               \
+        "This function draws a triangle filled with color, using the supplied vertices."                                \
+        TIC_API_FILL_REF,                                                                                               \
         7,                                                                                                              \
         7,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, float x1, float y1, float x2, float y2, float x3, float y3, u8 color)                                 \
+        tic_mem*, float x1, float y1, float x2, float y2, float x3, float y3, u32 color)                                \
                                                                                                                         \
     macro(trib,                                                                                                         \
         "trib(x1 y1 x2 y2 x3 y3 color)",                                                                                \
                                                                                                                         \
-        "This function draws a triangle border with color, using the supplied vertices.",                               \
+        "This function draws a triangle border with color, using the supplied vertices."                                \
+        TIC_API_FILL_REF,                                                                                               \
         7,                                                                                                              \
         7,                                                                                                              \
         0,                                                                                                              \
         void,                                                                                                           \
-        tic_mem*, float x1, float y1, float x2, float y2, float x3, float y3, u8 color)                                 \
+        tic_mem*, float x1, float y1, float x2, float y2, float x3, float y3, u32 color)                                \
                                                                                                                         \
                                                                                                                         \
     macro(ttri,                                                                                                         \

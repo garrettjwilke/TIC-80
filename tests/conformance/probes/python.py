@@ -206,6 +206,13 @@ def p_rect_missing_color():
 
 probe('rect/missing-color', p_rect_missing_color)
 
+def p_rect_pattern():
+    cls(0)
+    rect(1, 1, 3, 3, 6 + 8*256 + 42405*65536)
+    pix(1, 1)
+
+probe('rect/pattern', p_rect_pattern)
+
 # ---- rectb
 
 def p_rectb_border():
@@ -625,6 +632,13 @@ def p_paint_fill():
     pix(239, 135)
 
 probe('paint/fill', p_paint_fill)
+
+def p_paint_pattern():
+    cls(0)
+    paint(5, 5, 6 + 8*256 + 42405*65536)
+    pix(0, 0)
+
+probe('paint/pattern', p_paint_pattern)
 
 def p_paint_missing_color():
     cls(0)

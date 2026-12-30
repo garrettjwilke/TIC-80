@@ -14,6 +14,9 @@ if(BUILD_SOKOL)
     # that can honor it.
     target_compile_definitions(tic80studio PUBLIC VSYNC_ALWAYS_ON)
 
+    # No software renderer behind this layer, so the studio leaves `--soft` out.
+    target_compile_definitions(tic80studio PUBLIC BUILD_SOKOL)
+
     set(SOKOL_SRC ${CMAKE_SOURCE_DIR}/src/system/sokol/sokol_impl.c)
 
     add_library(sokol STATIC ${SOKOL_SRC})
@@ -22,10 +25,15 @@ if(BUILD_SOKOL)
     target_include_directories(sokol SYSTEM PUBLIC ${THIRDPARTY_DIR}/sokol)
 
     # The layer's own entry point: the console-only run must make no window.
-    target_compile_definitions(sokol PUBLIC SOKOL_NO_ENTRY)
+    # Android has no SOKOL_NO_ENTRY: sokol_app owns the entry and calls sokol_main().
+    if(NOT ANDROID)
+        target_compile_definitions(sokol PUBLIC SOKOL_NO_ENTRY)
+    endif()
 
     if(APPLE)
         target_compile_definitions(sokol PUBLIC SOKOL_METAL)
+    elseif(ANDROID)
+        target_compile_definitions(sokol PUBLIC SOKOL_GLES3)
     elseif(WIN32)
         target_compile_definitions(sokol PUBLIC SOKOL_D3D11 UNICODE)
     elseif(EMSCRIPTEN AND BUILD_SOKOL_WGPU)
@@ -61,8 +69,14 @@ if(BUILD_SOKOL)
         # Xbox-family pad or anything that presents as one. The pads it does
         # not place are read from the raw HID reports they send, which is what
         # hid — the HID class calls — and setupapi — the device list — are for.
-        # Both come with every Windows SDK, and neither is a redistributable.
-        target_link_libraries(sokol PRIVATE d3d11 xinput hid setupapi)
+        # The generic ones are read through DirectInput, whose joystick format
+        # is what the mapping table's references index: dinput8 is the library,
+        # and dxguid the interface id the DirectInput8Create call asks for.
+        # All come with every Windows SDK, and none is a redistributable.
+        target_link_libraries(sokol PRIVATE d3d11 xinput hid setupapi dinput8 dxguid)
+    elseif(ANDROID)
+        # GLES3 through EGL, and AAudio is the audio backend.
+        target_link_libraries(sokol PRIVATE android log aaudio EGL GLESv3 m)
     elseif(EMSCRIPTEN)
 
     else()
@@ -86,6 +100,7 @@ if(BUILD_SOKOL)
 
     set(TIC80_SRC
         ${CMAKE_SOURCE_DIR}/src/system/sokol/main.c
+        ${CMAKE_SOURCE_DIR}/src/system/sokol/keylayout.c
         ${CMAKE_SOURCE_DIR}/src/system/sokol/render.c)
 
     # The on-screen controls are their own module, and only a build that wants
@@ -96,6 +111,10 @@ if(BUILD_SOKOL)
         set(TIC80_SRC ${TIC80_SRC} ${CMAKE_SOURCE_DIR}/src/system/sokol/controls.c)
     endif()
 
+    if(ANDROID)
+        set(TIC80_SRC ${TIC80_SRC} ${CMAKE_SOURCE_DIR}/src/system/sokol/android.c)
+    endif()
+
     if(WIN32)
 
         configure_file("${PROJECT_SOURCE_DIR}/build/windows/tic80.rc.in" "${PROJECT_SOURCE_DIR}/build/windows/tic80.rc")
@@ -103,9 +122,14 @@ if(BUILD_SOKOL)
 
     endif()
 
-    # No WIN32 keyword: it asks for the GUI subsystem, where --cli prints
-    # nothing from a terminal.
-    add_executable(${TIC80_TARGET} ${TIC80_SRC})
+    if(ANDROID)
+        # A NativeActivity loads libtic80.so; there is no executable.
+        add_library(${TIC80_TARGET} SHARED ${TIC80_SRC})
+    else()
+        # No WIN32 keyword: it asks for the GUI subsystem, where --cli prints
+        # nothing from a terminal.
+        add_executable(${TIC80_TARGET} ${TIC80_SRC})
+    endif()
 
     # clay comes in the same way, through the controls the app draws
     target_include_directories(${TIC80_TARGET} SYSTEM PRIVATE ${THIRDPARTY_DIR}/clay)
@@ -116,6 +140,12 @@ if(BUILD_SOKOL)
         ${THIRDPARTY_DIR}/sokol)
 
     target_link_libraries(${TIC80_TARGET} PRIVATE tic80studio sokol)
+
+    if(APPLE)
+        # The keyboard layout query reads the current input source, which is
+        # Carbon's Text Input Sources API.
+        target_link_libraries(${TIC80_TARGET} PRIVATE "-framework Carbon")
+    endif()
 
     if(BUILD_TOUCH_INPUT)
         # The same name the SDL layer's touch input is compiled under.

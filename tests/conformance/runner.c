@@ -12,8 +12,9 @@
  * nothing here names one.
  *
  * Usage: api-conformance [probes dir] [--dump]
- * Exit: 0 — the table was printed, divergences and all; 2 — the measurement
- * broke (no reference, or a probe file that did not run).
+ * Exit: 0 — every measured language agrees with the reference; 1 — at least one
+ * red mark; 2 — the measurement broke (no reference, or a probe file that did
+ * not run).
  */
 #include "core/core.h"
 #include "script.h"
@@ -25,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <assert.h>
 
 #define MAX_LANGS    16 // MAX_SUPPORTED_LANGS, src/script.c
 #define MAX_SECTIONS 512
@@ -447,8 +449,32 @@ static bool langMeasured(const Lang* lang)
     return lang->hasFile && !lang->failed;
 }
 
+// The menu sorts by name; the default is the lowest id, Lua.
+static void checkScriptOrder(void)
+{
+    const tic_script** scripts = tic_scripts();
+
+    assert(scripts[0]);
+
+    const tic_script* fallback = scripts[0];
+
+    for(s32 i = 1; scripts[i]; i++)
+    {
+        assert(strcmp(scripts[i - 1]->name, scripts[i]->name) < 0);
+
+        if(scripts[i]->id < fallback->id)
+            fallback = scripts[i];
+    }
+
+#if defined(TIC_BUILD_WITH_LUA)
+    assert(strcmp(fallback->name, "lua") == 0);
+#endif
+}
+
 int main(int argc, char** argv)
 {
+    checkScriptOrder();
+
     const char* dir = "tests/conformance/probes";
     bool dump = false;
 
@@ -729,6 +755,10 @@ int main(int argc, char** argv)
     for(s32 l = 0; l < LangCount; l++)
         if(Langs[l].hasFile && Langs[l].failed)
             return 2;
+
+    // A red mark is the suite's finding: the job goes red with the table.
+    if(DivCount)
+        return 1;
 
     return 0;
 }

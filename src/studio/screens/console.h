@@ -25,6 +25,7 @@
 #include "tic.h"
 #include "api.h"
 #include "cart.h"
+#include "studio/export.h"
 #include "studio/fs.h"
 #include "studio/net.h"
 #include "studio/mouse.h"
@@ -34,9 +35,9 @@ typedef struct Console Console;
 typedef struct CommandDesc CommandDesc;
 typedef struct ConsoleAnswer ConsoleAnswer;
 
-// The console's vocabularies. Dispatch, tab completion and the usage strings
-// are generated from these, and the studio menu reads them for Help and Export;
-// the label is only for the menu.
+// The console's help vocabulary. Dispatch, tab completion and the usage
+// strings are generated from it, and the studio menu reads it for Help; the
+// label is only for the menu.
 // clang-format off
 #define HELP_CMD_LIST(macro)    \
     macro(version, "VERSION")   \
@@ -46,41 +47,13 @@ typedef struct ConsoleAnswer ConsoleAnswer;
     macro(vram, "VRAM")         \
     macro(commands, "COMMANDS") \
     macro(api, "API")           \
+    macro(fill, "FILL")         \
     macro(keys, "KEYS")         \
     macro(buttons, "BUTTONS")   \
     macro(startup, "STARTUP")   \
     macro(hotkeys, "HOTKEYS")   \
     macro(terms, "TERMS")       \
     macro(license, "LICENSE")
-// clang-format on
-
-// clang-format off
-#define EXPORT_GAME_LIST(macro)     \
-    macro(win, "WIN")               \
-    macro(linux, "LINUX")           \
-    macro(linuxarm, "LINUX ARM")    \
-    macro(mac, "MACOS")             \
-    macro(macintel, "MAC INTEL")    \
-    macro(html, "HTML")
-// clang-format on
-
-// clang-format off
-#define EXPORT_ASSET_LIST(macro)    \
-    macro(tiles, "TILES")           \
-    macro(sprites, "SPRITES")       \
-    macro(mapimg, "MAP")            \
-    macro(screen, "SCREEN")         \
-    macro(sfx, "SFX")               \
-    macro(music, "MUSIC")           \
-    macro(help, "HELP")
-// clang-format on
-
-// clang-format off
-#define EXPORT_CMD_LIST(macro)  \
-    EXPORT_GAME_LIST(macro)     \
-    macro(binary, "BINARY")     \
-    macro(map, "MAP DATA")      \
-    EXPORT_ASSET_LIST(macro)
 // clang-format on
 
 // What the console is given: the machine it draws on and reads its keys from,
@@ -91,6 +64,9 @@ typedef struct
     tic_mem* tic;
     struct tic_fs* fs;
     struct tic_net* net;
+#if !defined(__EMSCRIPTEN__)
+    struct tic_account* account;
+#endif
     const StudioConfig* config;
     MouseState* mouse;
 
@@ -113,8 +89,9 @@ typedef struct
 // ticks the console, since the console may not call into the studio.
 typedef struct ConsoleView
 {
-    bool inFront;     // the console is the screen the host is showing
-    bool cartChanged; // the cart differs from what the host last saved
+    bool inFront;      // the console is the screen the host is showing
+    bool cartChanged;  // the cart differs from what the host last saved
+    bool pointerOwned; // the menubar owns the pointer this frame
 
 } ConsoleView;
 
@@ -136,7 +113,6 @@ typedef enum
     CONSOLE_ASK_CONFIRM,      // these rows: yes or no
     CONSOLE_ASK_CART_LOADED,  // take the loaded cart's identity, or refresh
     CONSOLE_ASK_CART_SAVE,    // save the cart under this name
-    CONSOLE_ASK_CART_FETCH,   // find and load the cart with this hash
     CONSOLE_ASK_EXPORT_SFX,   // write sample `index` to `name`
     CONSOLE_ASK_EXPORT_MUSIC, // write track `index` of bank `bank` to `name`
 
@@ -155,21 +131,33 @@ typedef struct
     const char* name;
     bool clear;
 
-    const char* hash;    // CART_FETCH
-    const char* section; // CART_FETCH
-
     s32 index; // EXPORT_SFX / EXPORT_MUSIC
     s32 bank;  // EXPORT_MUSIC
+    s32 line;  // CODE: the 1-based source line, 0 for none
 
 } ConsoleAsk;
+
+// One runtime error the binding placed: the console buffer range of its printed
+// text and the line it points at.
+enum
+{
+    CONSOLE_ERROR_LINKS = 64
+};
+
+typedef struct
+{
+    s32 block;
+    s32 size;
+    s32 line;
+} ConsoleErrorLink;
 
 // What the host answers with; which fields a kind sets is noted on the kind.
 struct ConsoleAnswer
 {
-    bool yes;            // CONFIRM
-    bool ok;             // EXPORT_SFX / EXPORT_MUSIC: it was written
-    CartSaveResult save; // CART_SAVE
-    const char* name;    // the cart's name after the ask: LOADED, SAVE, FETCH
+    bool yes;         // CONFIRM
+    bool ok;          // EXPORT_SFX / EXPORT_MUSIC: it was written
+    fs_result result; // CART_SAVE: the filesystem's answer
+    const char* name; // the cart's name after the ask: LOADED, SAVE
 };
 
 struct Console
@@ -178,6 +166,9 @@ struct Console
     tic_mem* tic;
     struct tic_fs* fs;
     struct tic_net* net;
+#if !defined(__EMSCRIPTEN__)
+    struct tic_account* account;
+#endif
     const StudioConfig* config;
     MouseState* mouse;
 
@@ -196,22 +187,32 @@ struct Console
     bool waiting;  // the host has taken the ask and owes an answer
     bool counting; // the command's ask is out: it counts on the answer
 
+#if !defined(__EMSCRIPTEN__)
+    // A `login` is waiting for its terminal answer: ESC cancels it, and the
+    // console holds the next command until then.
+    bool loginPending;
+
+    // The pairing's link and code and their places in the text: a click opens
+    // the link, and the code copies to the clipboard. On a platform with a
+    // browser the link carries the code, and the code line is left out.
+    struct
+    {
+        char url[512];
+        char code[TICNAME_MAX];
+        s32 urlBlock;
+        s32 urlSize;
+        s32 codeBlock;
+        s32 codeSize;
+    } login;
+#endif
+    bool fsPending; // the command's filesystem operation has not answered yet
+    bool failed;    // a command failed or was refused; the CLI run exits non-zero
+
     // The flow that asked, picking itself up when the answer comes.
     void (*onAnswer)(Console*, const ConsoleAnswer*);
 
-    // What a CART_FETCH needs when it is answered: the caller's callback and
-    // data, and the cart's own name, hash and section — owned here, because a
-    // public-directory load frees its strings the moment it has asked.
-    struct
-    {
-        fs_done_callback callback;
-        void* calldata;
-
-        char name[TICNAME_MAX];
-        char hash[TICNAME_MAX];
-        char section[TICNAME_MAX];
-
-    } fetch;
+    char loadedName[TICNAME_MAX]; // the resolved name the host is told about
+    char promptDir[TICNAME_MAX];  // the path the last printed prompt names
 
     struct
     {
@@ -245,6 +246,21 @@ struct Console
     u8* color;
     char exportName[TICNAME_MAX]; // the export's file, until it is answered
     s32 progressLine;             // the export's GET row, -1 before the first report
+
+    struct
+    {
+        ConsoleErrorLink items[CONSOLE_ERROR_LINKS];
+        s32 count;
+        s32 hover; // the link under the pointer, -1 for none
+        s32 line;  // the last positioned error line, 0 for none
+
+        struct
+        {
+            s32 line;  // 0 when no error is being captured
+            s32 index; // the link being filled, -1 before its first symbol
+        } capture;
+
+    } errors;
 
     struct
     {
@@ -283,9 +299,13 @@ void console_free(Console* console);
 void console_tick(Console* console);
 void console_answer(Console* console, const ConsoleAnswer* answer);
 void console_done(Console* console);
+void console_refresh(Console* console);
 bool console_active(const Console* console);
+bool console_failed(const Console* console);
 void console_trace(Console* console, const char* text, u8 color);
 void console_error(Console* console, const char* info);
+s32 console_error_line(const Console* console);
+void console_clear_errors(Console* console);
 
 // The --cmd batch, for the host that runs the cart and comes back: when the
 // launch keeps its commands and they have all run, they are rewound and this

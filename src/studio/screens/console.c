@@ -30,11 +30,16 @@
 #include "studio/embed.h"
 #include "studio/fs.h"
 #include "studio/net.h"
+#if !defined(__EMSCRIPTEN__)
+#include "studio/account.h"
+#endif
 #include "ext/png.h"
 #include "ext/json.h"
 #include "zip.h"
 #include "retro_endianness.h"
 #include "runtime_versions.h"
+#include "script.h"
+#include "fontmap.h"
 
 #if defined(TIC80_PRO)
 #include "studio/project.h"
@@ -65,16 +70,29 @@
 #define CONSOLE_BACK_TEXT_COLOR     tic_color_grey
 #define CONSOLE_FRONT_TEXT_COLOR    tic_color_light_grey
 #define CONSOLE_ERROR_TEXT_COLOR    tic_color_red
-#define CONSOLE_LINK_TEXT_COLOR     tic_color_blue
+#define CONSOLE_LINK_TEXT_COLOR     tic_color_light_blue
 #define CONSOLE_CURSOR_BLINK_PERIOD TIC80_FRAMERATE
 #define CONSOLE_CURSOR_DELAY        (TIC80_FRAMERATE / 2)
-#define CONSOLE_BUFFER_WIDTH        (STUDIO_TEXT_BUFFER_WIDTH)
-#define CONSOLE_BUFFER_HEIGHT       (STUDIO_TEXT_BUFFER_HEIGHT)
-#define CONSOLE_BUFFER_SCREENS      64
-#define CONSOLE_BUFFER_SCREEN       (CONSOLE_BUFFER_WIDTH * CONSOLE_BUFFER_HEIGHT)
-#define CONSOLE_BUFFER_SIZE         (CONSOLE_BUFFER_SCREEN * CONSOLE_BUFFER_SCREENS)
-#define CONSOLE_BUFFER_ROWS         (CONSOLE_BUFFER_SIZE / CONSOLE_BUFFER_WIDTH)
-#define DEFAULT_CHMOD               0755
+// The pairing's link opens where the platform has a browser; the code copies
+// everywhere.
+#if defined(__TIC_WINDOWS__) || defined(__TIC_LINUX__) || defined(__TIC_MACOSX__) || defined(__TIC_ANDROID__)
+#define CAN_OPEN_URL 1
+#else
+#define CAN_OPEN_URL 0
+#endif
+#define CONSOLE_BUFFER_WIDTH   (STUDIO_TEXT_BUFFER_WIDTH)
+#define CONSOLE_BUFFER_HEIGHT  (STUDIO_TEXT_BUFFER_HEIGHT)
+#define CONSOLE_BUFFER_SCREENS 64
+#define CONSOLE_BUFFER_SCREEN  (CONSOLE_BUFFER_WIDTH * CONSOLE_BUFFER_HEIGHT)
+#define CONSOLE_BUFFER_SIZE    (CONSOLE_BUFFER_SCREEN * CONSOLE_BUFFER_SCREENS)
+// Tab-complete options outgrow one screen; the hint wraps in the console.
+#define CONSOLE_OPTIONS_SIZE 4096
+#define CONSOLE_BUFFER_ROWS  (CONSOLE_BUFFER_SIZE / CONSOLE_BUFFER_WIDTH)
+#define CONSOLE_ERROR_UNSET  (-CONSOLE_BUFFER_SIZE - 1)
+#define DEFAULT_CHMOD        0755
+// Slot 0 draws the ─ glyph, while a cell of 0 is the empty one: the console
+// keeps the line under a byte no slot uses.
+#define CONSOLE_CELL_LINE 0xFF
 
 // clang-format off
 #define IMPORT_CMD_LIST(macro)  \
@@ -196,13 +214,19 @@ static const struct HotkeysRowCodeEditor
         {"CTRL+D", "Duplicate current line."},
         {"CTRL+J", "Newline."},
         {"CTRL+A", "Select all."},
-        {"CTRL+F1", "Bookmark current line."},
-        {"F1", "Move to next bookmark."},
+        {"CTRL+F1", "Insert or remove a bookmark line."},
+        {"F1", "Move to next bookmark line."},
+        {"SHIFT+F1", "Move to previous bookmark line."},
         {"CTRL+B", "Show bookmark list."},
         {"CTRL+O", "Show code outline and navigate functions."},
         {"CTRL+TAB", "Indent line."},
         {"CTRL+SHIFT+TAB", "Unindent line."},
         {"CTRL+/", "Comment/Uncomment line."},
+        {"ALT+C", "Open the character map."},
+        {
+            "UTF-8",
+            "The editor and console show one glyph per character. print() takes UTF-8 in every language; ALT+C inserts the character.",
+        },
         {"RIGHT CLICK", "Drag."},
         {"SCROLL WHEEL", "Vertical scrolling."},
         {"SHIFT+SCROLL WHEEL", "Horizontal scrolling."},
@@ -219,10 +243,16 @@ static const struct HotkeysRowSpriteEditor
 } HotkeysTextSpriteEditor[] =
     {
         {"TAB", "Switch tiles/sprites."},
-        {"CTRL+LEFT/RIGHT", "Switch sheet page."},
+        {"CTRL+SHIFT+LEFT/RIGHT", "Switch sheet page."},
+        {"CTRL+ARROWS", "Move the cursor by the canvas size."},
+        {"LEFT/RIGHT", "Move the cursor; at the page edge it crosses to the next/previous page (2bpp/1bpp)."},
+        {"HOME/END", "Move the cursor to the page's left/right edge."},
+        {"PAGEUP/PAGEDOWN", "Move the cursor to the page's top/bottom."},
+        {"CTRL+RIGHT CLICK", "Pick the color under the pointer (brush tool)."},
+        {"CTRL+C/X/V", "Copy, cut or paste the selection; the right-click color stays empty."},
         {"[]", "Choose previous/next palette color."},
         {"-/=", "Change brush size."},
-        {"SCROLL", "Canvas zoom."},
+        {"SCROLL", "Change the canvas size (8x8, 16x16, 32x32, 64x64)."},
         {"1", "Select brush."},
         {"2", "Select color picker."},
         {"3", "Select selection tool."},
@@ -374,7 +404,7 @@ struct CommandDesc
 
 static const char* PngExt = PNG_EXT;
 
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || (defined(__ANDROID__) && defined(BUILD_SOKOL))
 #define CAN_ADDGET_FILE 1
 #endif
 
@@ -454,9 +484,11 @@ static char* replaceHelpTokens(const char* text)
     char* replaced1 = str_replace(text, "$LANG_NAMES$", langnames);
     char* replaced2 = str_replace(replaced1, "$LANG_EXTENSIONS$", langextensions);
     char* replaced3 = str_replace(replaced2, "$LANG_NAMES_SPACED$", langnamesspaced);
+    char* replaced4 = str_replace(replaced3, "$FILL_PATTERNS$", "`help fill`");
+    free(replaced3);
     free(replaced2);
     free(replaced1);
-    return replaced3;
+    return replaced4;
 }
 
 static void scrollBuffer(char* buffer)
@@ -465,12 +497,40 @@ static void scrollBuffer(char* buffer)
     memset(buffer + CONSOLE_BUFFER_SIZE - CONSOLE_BUFFER_WIDTH, 0, CONSOLE_BUFFER_WIDTH);
 }
 
+static void scrollErrorLinks(Console* console)
+{
+    for(s32 i = 0; i < console->errors.count;)
+    {
+        ConsoleErrorLink* link = &console->errors.items[i];
+        const bool capturing = console->errors.capture.line && i == console->errors.capture.index;
+
+        // The captured link's size is not final yet and its block may still be
+        // unset; shift it, but leave the drop to the end of the print.
+        if(link->block != CONSOLE_ERROR_UNSET)
+            link->block -= CONSOLE_BUFFER_WIDTH;
+
+        if(!capturing && link->block + link->size <= 0)
+        {
+            if(console->errors.capture.line && console->errors.capture.index > i)
+                console->errors.capture.index--;
+
+            memmove(link, link + 1, sizeof(ConsoleErrorLink) * (console->errors.count - i - 1));
+            console->errors.count--;
+        }
+        else
+            i++;
+    }
+
+    console->errors.hover = -1;
+}
+
 static void scrollConsole(Console* console)
 {
     while(console->cursor.pos.y >= CONSOLE_BUFFER_HEIGHT * CONSOLE_BUFFER_SCREENS)
     {
         scrollBuffer(console->text);
         scrollBuffer((char*)console->color);
+        scrollErrorLinks(console);
 
         console->cursor.pos.y--;
     }
@@ -518,14 +578,38 @@ static void nextLine(Console* console)
     console->cursor.pos.y++;
 }
 
-static bool iswrap(char sym)
+// The wrap cells are the blanks and the bar; a collection slot is a glyph,
+// so the cell byte alone cannot classify it.
+static bool iswrap(char sym, u32 codepoint)
 {
-    switch(sym)
+    if(sym == ' ')
+        return true;
+
+    return codepoint == '\n' || sym == '|';
+}
+
+// The glyph slot of a code point: ASCII stays itself, a mapped character its
+// slot, an unknown one '?', slot 0 (─) CONSOLE_CELL_LINE. Returns the
+// character's byte length and its code point.
+static s32 consoleCell(const char* text, char* symbol, u32* codepoint)
+{
+    u32 code = 0;
+    const s32 length = tic_font_utf8_next(text, 4, &code);
+
+    if(code == '\n')
+        *symbol = '\n';
+    else if(code < 0x20 || code == 0x7F || code == 0xFE0E || code == 0xFE0F)
+        *symbol = ' ';
+    else if(code < 0x80)
+        *symbol = (char)code;
+    else
     {
-        case '|': return true;
+        const u8 slot = tic_font_slot(code);
+        *symbol = slot == TIC_FONT_SLOT_NONE ? '?' : (char)(slot ? slot : CONSOLE_CELL_LINE);
     }
 
-    return isspace((u8)sym);
+    *codepoint = code;
+    return length;
 }
 
 static void consolePrintOffset(Console* console, const char* text, u8 color, s32 wrapLineOffset)
@@ -536,32 +620,93 @@ static void consolePrintOffset(Console* console, const char* text, u8 color, s32
 
     console->cursor.pos = cursorPos(console);
 
-    for(const char* ptr = text; *ptr; ptr++)
+    // A run as wide as the line or wider cannot fit on a fresh one either: let
+    // the line's edge wrap it, keeping its pieces together.
+    bool inRun = false;
+    bool longRun = false;
+
+    for(const char* ptr = text; *ptr;)
     {
-        char symbol = *ptr;
+        char symbol = 0;
+        u32 codepoint = 0;
+        const s32 length = consoleCell(ptr, &symbol, &codepoint);
 
         scrollConsole(console);
 
-        if(symbol == '\n')
+        if(codepoint == '\n')
+        {
             nextLine(console);
+            inRun = false;
+        }
         else
         {
-            if(!iswrap(symbol))
+            if(iswrap(symbol, codepoint))
+                inRun = false;
+            else
             {
-                const char* cur = ptr;
-                s32 len = CONSOLE_BUFFER_WIDTH;
-
-                while(*cur && !iswrap(*cur++))
-                    len--;
-
-                if(len > 0 && len <= console->cursor.pos.x)
+                if(!inRun)
                 {
-                    nextLine(console);
-                    console->cursor.pos.x = wrapLineOffset;
+                    const char* cur = ptr;
+                    s32 run = 0;
+
+                    while(*cur)
+                    {
+                        char cell = 0;
+                        u32 code = 0;
+                        const s32 cellLength = consoleCell(cur, &cell, &code);
+
+                        if(iswrap(cell, code))
+                            break;
+
+                        run++;
+                        cur += cellLength;
+                    }
+
+                    longRun = run >= CONSOLE_BUFFER_WIDTH;
+                    inRun = true;
+                }
+
+                if(!longRun)
+                {
+                    const char* cur = ptr;
+                    s32 len = CONSOLE_BUFFER_WIDTH;
+
+                    while(*cur && len > 0)
+                    {
+                        char cell = 0;
+                        u32 code = 0;
+                        const s32 cellLength = consoleCell(cur, &cell, &code);
+
+                        if(iswrap(cell, code))
+                            break;
+
+                        len--;
+                        cur += cellLength;
+                    }
+
+                    if(len > 0 && len <= console->cursor.pos.x)
+                    {
+                        nextLine(console);
+                        console->cursor.pos.x = wrapLineOffset;
+
+                        // The wrap may pass the buffer's last row: scroll before
+                        // the symbol lands, or it is written out of bounds.
+                        scrollConsole(console);
+                    }
                 }
             }
 
-            setSymbol(console, symbol, iswrap(symbol) ? tic_color_dark_grey : color, cursorOffset(console));
+            s32 offset = cursorOffset(console);
+
+            if(console->errors.capture.line && console->errors.capture.index >= 0)
+            {
+                ConsoleErrorLink* link = &console->errors.items[console->errors.capture.index];
+
+                if(link->block == CONSOLE_ERROR_UNSET)
+                    link->block = offset;
+            }
+
+            setSymbol(console, symbol, iswrap(symbol, codepoint) ? tic_color_dark_grey : color, offset);
 
             console->cursor.pos.x++;
 
@@ -571,6 +716,8 @@ static void consolePrintOffset(Console* console, const char* text, u8 color, s32
                 console->cursor.pos.x = wrapLineOffset;
             }
         }
+
+        ptr += length;
     }
 
     console->input.text = console->text + cursorOffset(console);
@@ -602,6 +749,7 @@ static void printLink(Console* console, const char* text)
 
 static void printError(Console* console, const char* text)
 {
+    console->failed = true;
     consolePrint(console, text, CONSOLE_ERROR_TEXT_COLOR);
 }
 
@@ -626,6 +774,13 @@ static void clearSelection(Console* console)
 static void commandDoneLine(Console* console, bool newLine)
 {
     console->progressLine = -1;
+    console->fsPending = false;
+
+    if(console->counting)
+    {
+        console->counting = false;
+        console->commands.current++;
+    }
 
     if(!console->args.cli)
     {
@@ -634,6 +789,8 @@ static void commandDoneLine(Console* console, bool newLine)
 
         char dir[TICNAME_MAX];
         tic_fs_dir(console->fs, dir);
+        snprintf(console->promptDir, sizeof console->promptDir, "%s", dir);
+
         if(strlen(dir))
             printBack(console, dir);
 
@@ -654,6 +811,53 @@ static void commandDoneLine(Console* console, bool newLine)
 static void commandDone(Console* console)
 {
     commandDoneLine(console, true);
+}
+
+// One filesystem operation per command: the next command waits for its answer.
+static void fsBegin(Console* console)
+{
+    console->fsPending = true;
+}
+
+// A login in progress holds the next command until the pairing answers.
+static bool commandPending(const Console* console)
+{
+#if !defined(__EMSCRIPTEN__)
+    return console->loginPending;
+#else
+    (void)console;
+    return false;
+#endif
+}
+
+// The one result renderer: a session that ended points at signing in.
+static void printFsError(Console* console, fs_result result)
+{
+    printError(console, "\n");
+
+    if(result.code == FS_SESSION)
+#if defined(__EMSCRIPTEN__)
+        printError(console, "sign in on tic80.com");
+#else
+        printError(console, "the session ended, please sign in");
+#endif
+    else
+        printError(console, result.message ? result.message : "the operation failed");
+
+    printLine(console);
+}
+
+static void printFsUsage(Console* console, const fs_usage* usage)
+{
+    if(usage && usage->has_usage)
+    {
+        char used[32], limit[32];
+        char line[96];
+        snprintf(line, sizeof line, "\n%d/%d carts, %s/%s", usage->count, usage->max_count,
+                 tic_fs_size_text(usage->bytes, used, sizeof used),
+                 tic_fs_size_text(usage->max_bytes, limit, sizeof limit));
+        printBack(console, line);
+    }
 }
 
 // The console reports what it wants and the host serves it after the tick; what
@@ -679,9 +883,20 @@ static void askCart(Console* console, const char* name, bool clear, void (*onAns
     console->onAnswer = onAnswer;
 }
 
+// The console's cells are glyph slots; print takes the character a slot draws.
 static inline void drawChar(tic_mem* tic, char symbol, s32 x, s32 y, u8 color, bool alt)
 {
-    tic_api_print(tic, (char[]){symbol, '\0'}, x, y, color, true, 1, alt);
+    char text[8] = {0};
+    const u32 codepoint = (u8)symbol == CONSOLE_CELL_LINE
+                              ? 0x2500
+                              : tic_font_codepoint((u8)symbol);
+
+    if(codepoint)
+        tic_font_utf8_encode(codepoint, text);
+    else
+        text[0] = '?';
+
+    tic_api_print(tic, text, x, y, color, true, 1, alt);
 }
 
 static void drawCursor(Console* console)
@@ -695,6 +910,10 @@ static void drawCursor(Console* console)
     pos.y *= STUDIO_TEXT_HEIGHT;
 
     u8 symbol = console->input.text[console->input.pos];
+
+    // The end of the input is the empty cell, not a glyph.
+    if(!symbol)
+        symbol = ' ';
 
     bool inverse = console->cursor.delay || console->tickCounter % CONSOLE_CURSOR_BLINK_PERIOD < CONSOLE_CURSOR_BLINK_PERIOD / 2;
 
@@ -725,20 +944,30 @@ static void drawConsoleText(Console* console)
     if(select.start > select.end)
         SWAP(select.start, select.end, const char*);
 
+    const ConsoleErrorLink* hovered = console->errors.hover >= 0
+                                          ? &console->errors.items[console->errors.hover]
+                                          : NULL;
+
     while(ptr < end)
     {
-        char symbol = *ptr++;
+        const char* current = ptr++;
+        char symbol = *current;
         u8 color = *colorPointer++;
         bool hasSymbol = symbol && symbol != ' ';
         bool drawSelection = ptr > select.start && ptr <= select.end;
+        s32 offset = (s32)(current - console->text);
+        bool inverted = hovered && offset >= hovered->block && offset < hovered->block + hovered->size;
+        bool inverse = drawSelection || inverted;
         s32 x = pos.x * STUDIO_TEXT_WIDTH;
         s32 y = pos.y * STUDIO_TEXT_HEIGHT;
 
         if(drawSelection)
             tic_api_rect(tic, x, y - 1, STUDIO_TEXT_WIDTH, STUDIO_TEXT_HEIGHT, hasSymbol ? color : CONSOLE_INPUT_COLOR);
+        else if(inverted)
+            tic_api_rect(tic, x, y - 1, STUDIO_TEXT_WIDTH, STUDIO_TEXT_HEIGHT, CONSOLE_ERROR_TEXT_COLOR);
 
         if(hasSymbol)
-            drawChar(console->tic, symbol, x, y, drawSelection ? TIC_COLOR_BG : color, false);
+            drawChar(console->tic, symbol, x, y, inverse ? TIC_COLOR_BG : color, false);
 
         if(++pos.x == CONSOLE_BUFFER_WIDTH)
         {
@@ -883,12 +1112,31 @@ static void onLoaded(Console* console, const ConsoleAnswer* answer)
     commandDone(console);
 }
 
+static void printSectionLoaded(Console* console, const char* section)
+{
+    printBack(console, "\n");
+    printFront(console, section);
+    printBack(console, " loaded!\n");
+}
+
+static void onSectionLoaded(Console* console, const ConsoleAnswer* answer)
+{
+    (void)answer;
+    commandDone(console);
+}
+
 static void onCartLoaded(Console* console, const char* name, const char* section)
 {
     tic_api_reset(console->tic);
 
     // Replacing one section keeps the cart's name; a whole cart takes one.
-    askCart(console, section ? NULL : name, false, onLoaded);
+    if(section)
+    {
+        printSectionLoaded(console, section);
+        askCart(console, NULL, false, onSectionLoaded);
+    }
+    else
+        askCart(console, name, false, onLoaded);
 }
 
 static inline tic_cartridge* newCart()
@@ -896,84 +1144,112 @@ static inline tic_cartridge* newCart()
     return malloc(sizeof(tic_cartridge));
 }
 
-static void onFetched(Console* console, const ConsoleAnswer* answer)
-{
-    printCartLoaded(console, answer->name);
-
-    if(console->fetch.callback)
-        console->fetch.callback(console->fetch.calldata);
-
-    commandDone(console);
-}
-
-static void loadByHash(Console* console, const char* name, const char* hash, const char* section, fs_done_callback callback, void* data)
-{
-    console->active = false;
-
-    console->fetch.callback = callback;
-    console->fetch.calldata = data;
-
-    // The ask is served a frame from now, and whoever asked is free to let its
-    // strings go in the meantime — the public-directory path does.
-    strcpy(console->fetch.name, name);
-    strcpy(console->fetch.hash, hash);
-    console->fetch.section[0] = '\0';
-    if(section)
-        strcpy(console->fetch.section, section);
-
-    console->ask = (ConsoleAsk){
-        .kind = CONSOLE_ASK_CART_FETCH,
-        .name = console->fetch.name,
-        .hash = console->fetch.hash,
-        .section = section ? console->fetch.section : NULL,
-    };
-
-    console->onAnswer = onFetched;
-}
-
 typedef struct
 {
     Console* console;
-    char* name;
-    char* hash;
-    char* section;
-} LoadPublicCartData;
+    char name[TICNAME_MAX];    // the cart name the console derived
+    char param[TICNAME_MAX];   // the name as typed
+    char section[TICNAME_MAX]; // the section to replace, empty for a whole cart
+    bool retried;              // the typed name was tried after the derived one
+} LoadCartData;
 
-static bool compareFilename(const char* name, const char* title, const char* hash, s32 id, void* data, bool dir)
+static void onLoadDone(const char* name, const u8* bytes, s32 size, fs_result result, void* data)
 {
-    (void)dir;
-    (void)id;
-    (void)title;
-    LoadPublicCartData* loadPublicCartData = data;
+    LoadCartData* load = data;
+    Console* console = load->console;
+    const char* section = *load->section ? load->section : NULL;
 
-    if(strcmp(name, loadPublicCartData->name) == 0 && hash && strlen(hash))
+    if(result.code != FS_OK)
     {
-        loadPublicCartData->hash = strdup(hash);
-        return false;
+        // A typed PNG/project extension gets its own try, as before one call.
+        if(!load->retried && strcmp(load->param, load->name) != 0 &&
+           (tic_tool_has_ext(load->param, PngExt) || tic_tool_is_project(load->param)))
+        {
+            load->retried = true;
+            tic_fs_load(console->fs, load->param, onLoadDone, load);
+            return;
+        }
+
+        printFsError(console, result);
+        commandDone(console);
+        free(load);
+        return;
     }
 
-    return true;
-}
+    tic_cartridge* cart = newCart();
 
-static void fileFound(void* data)
-{
-    LoadPublicCartData* loadPublicCartData = data;
-    Console* console = loadPublicCartData->console;
+    if(cart)
+    {
+        bool loaded = false;
 
-    if(loadPublicCartData->hash)
-        loadByHash(console, loadPublicCartData->name, loadPublicCartData->hash, loadPublicCartData->section, NULL, NULL);
+        if(tic_tool_has_ext(name, PngExt))
+        {
+            tic_cartridge* png = loadPngCart((png_buffer){(u8*)bytes, size});
+
+            if(png)
+            {
+                memcpy(cart, png, sizeof(tic_cartridge));
+                free(png);
+                loaded = true;
+            }
+            else
+            {
+                printError(console, "\npng cart loading error");
+                printLine(console);
+            }
+        }
+#if defined(TIC80_PRO)
+        else if(tic_tool_is_project(name))
+        {
+            loaded = tic_project_load(name, (const char*)bytes, size, cart);
+
+            if(!loaded)
+            {
+                printError(console, "\nproject loading error");
+                printLine(console);
+            }
+        }
+#else
+        else if(tic_tool_is_project(name))
+        {
+            printError(console, "\nproject loading error");
+            printFront(console, "\nThis version only supports binary .png or .tic cartridges.");
+            printLine(console);
+            printFront(console, "\nTIC-80 ");
+            consolePrint(console, "PRO", tic_color_light_blue);
+            printFront(console, " is needed for text files.");
+            printLine(console);
+            printFront(console, "\nLearn more:\n");
+            printLink(console, "https://tic80.com/pro");
+        }
+#endif
+        else
+        {
+            tic_cart_load(cart, bytes, size);
+            loaded = true;
+        }
+
+        if(loaded)
+        {
+            // The ask outlives the answer: the name is the console's own now.
+            snprintf(console->loadedName, sizeof console->loadedName, "%s", name);
+
+            tic_tool_load_section(console->tic, cart, section);
+            onCartLoaded(console, console->loadedName, section);
+        }
+
+        free(cart);
+
+        if(!loaded)
+            commandDone(console);
+    }
     else
     {
-        char msg[TICNAME_MAX];
-        sprintf(msg, "\nerror: `%s` file not loaded", loadPublicCartData->name);
-        printError(console, msg);
+        printFsError(console, result);
         commandDone(console);
     }
 
-    FREE(loadPublicCartData->name);
-    FREE(loadPublicCartData->hash);
-    FREE(loadPublicCartData->section);
-    FREE(loadPublicCartData);
+    free(load);
 }
 
 static bool printUsage(Console* console, const char* command);
@@ -981,9 +1257,9 @@ static bool printUsage(Console* console, const char* command);
 static void onLoadCommandConfirmed(Console* console, const void* data)
 {
     (void)data;
+
     if(console->desc->count > 0)
     {
-
         const char* param = console->desc->params->key;
         const char* name = tic_tool_cart_name(param);
         const char* section = console->desc->count > 1 ? console->desc->params[1].key : NULL;
@@ -1017,103 +1293,63 @@ static void onLoadCommandConfirmed(Console* console, const void* data)
             }
         }
 
-        if(tic_fs_ispubdir(console->fs))
         {
-            LoadPublicCartData loadPublicCartData = {console, strdup(name), NULL, section ? strdup(section) : NULL};
-            tic_fs_enum(console->fs, compareFilename, fileFound, MOVE(loadPublicCartData));
+            LoadCartData* load = calloc(1, sizeof(LoadCartData));
 
-            return;
-        }
-        else
-        {
-            s32 size = 0;
-            void* buf = strcmp(name, CONFIG_TIC_PATH) == 0
-                            ? tic_fs_loadroot(console->fs, name, &size)
-                            : tic_fs_load(console->fs, name, &size);
+            if(!load)
+            {
+                printError(console, "\nout of memory");
+                printLine(console);
+                commandDone(console);
+                return;
+            }
 
-            if(buf) SCOPE(free(buf))
-                {
-                    tic_cartridge* cart = newCart();
+            load->console = console;
+            strcpy(load->name, name);
+            strcpy(load->param, param);
+            if(section)
+                strcpy(load->section, section);
 
-                    SCOPE(free(cart))
+            // The config is app storage, not a mount's file.
+            if(strcmp(name, CONFIG_TIC_PATH) == 0)
+            {
+                s32 size = 0;
+                void* bytes = tic_fs_loadroot(console->fs, name, &size);
+
+                if(bytes) SCOPE(free(bytes))
                     {
-                        tic_cart_load(cart, buf, size);
-                        tic_tool_load_section(console->tic, cart, section);
-                        onCartLoaded(console, name, section);
-                    }
-                }
-            else if(tic_tool_has_ext(param, PngExt) && tic_fs_exists(console->fs, param))
-            {
-                png_buffer buffer;
-                buffer.data = tic_fs_load(console->fs, param, &buffer.size);
+                        tic_cartridge* cart = newCart();
 
-                SCOPE(free(buffer.data))
-                {
-                    tic_cartridge* cart = loadPngCart(buffer);
-
-                    if(cart) SCOPE(free(cart))
+                        SCOPE(free(cart))
                         {
+                            snprintf(console->loadedName, sizeof console->loadedName, "%s", name);
+                            tic_cart_load(cart, bytes, size);
                             tic_tool_load_section(console->tic, cart, section);
-                            onCartLoaded(console, param, section);
+                            onCartLoaded(console, console->loadedName, section);
                         }
-                    else
-                        printError(console, "\npng cart loading error");
-                }
-            }
-            else
-            {
-                const char* path = param;
-
-#if defined(TIC80_PRO)
-                if(tic_tool_is_project(path))
-                {
-                    void* cartData = tic_fs_load(console->fs, path, &size);
-
-                    if(cartData) SCOPE(free(cartData))
-                        {
-                            tic_cartridge* cart = newCart();
-
-                            SCOPE(free(cart))
-                            {
-                                tic_project_load(path, cartData, size, cart);
-                                tic_tool_load_section(console->tic, cart, section);
-                                onCartLoaded(console, path, section);
-                            }
-                        }
-                    else
-                        printError(console, "\nproject loading error");
-                }
+                    }
                 else
+                {
                     printError(console, "\nfile not found");
-#else
-                if(tic_tool_is_project(path))
-                {
-                    printError(console, "\nproject loading error");
-                    printFront(console, "\nThis version only supports binary .png or .tic cartridges.");
                     printLine(console);
-                    printFront(console, "\nTIC-80 ");
-                    consolePrint(console, "PRO", tic_color_light_blue);
-                    printFront(console, " is needed for text files.");
-                    printLine(console);
-                    printFront(console, "\nLearn more:\n");
-                    printLink(console, "https://tic80.com/pro");
-                }
-                else
-                {
-                    printError(console, "\ncart loading error");
+                    commandDone(console);
                 }
 
-#endif
+                free(load);
+                return;
             }
-        }
-    }
-    else
-        printUsage(console, console->desc->command);
 
-    // A load that asked the host for the cart's name finishes on that answer,
-    // where the message and the prompt are printed.
-    if(console->ask.kind == CONSOLE_ASK_NONE)
-        commandDone(console);
+            // One command, one outstanding load: nothing starts until it answers.
+            fsBegin(console);
+            tic_fs_load(console->fs, name, onLoadDone, load);
+        }
+
+        return;
+    }
+
+    console->failed = true;
+    printUsage(console, console->desc->command);
+    commandDone(console);
 }
 
 typedef void (*ConsoleConfirmCallback)(Console* console, const void* data);
@@ -1277,22 +1513,25 @@ static void insertInputText(Console* console, const char* text)
 {
     s32 size = (s32)(strlen(text));
     s32 offset = getInputOffset(console);
+    s32 room = CONSOLE_BUFFER_SIZE - offset;
 
-    if(size < CONSOLE_BUFFER_SIZE - offset)
+    if(room > 0)
     {
         char* pos = console->text + offset;
         u8* color = console->color + offset;
+        s32 len = (s32)(strlen(pos));
 
+        // The moved tail and its terminator must stay inside the buffer.
+        if(size + len < room)
         {
-            s32 len = (s32)(strlen(pos));
             memmove(pos + size, pos, len);
             memmove(color + size, color, len);
+
+            memcpy(pos, text, size);
+            memset(color, CONSOLE_INPUT_COLOR, size);
+
+            console->input.pos += size;
         }
-
-        memcpy(pos, text, size);
-        memset(color, CONSOLE_INPUT_COLOR, size);
-
-        console->input.pos += size;
     }
 
     clearSelection(console);
@@ -1314,10 +1553,10 @@ static void addTabCompleteOption(TabCompleteData* data, const char* option)
         if(strlen(data->options) == 0)
         {
             // This is the first option to be added. Initialize the prefix.
-            strncpy(data->commonPrefix, option, CONSOLE_BUFFER_SCREEN);
+            strncpy(data->commonPrefix, option, CONSOLE_OPTIONS_SIZE);
             // strncpy does not null-terminate if the source string is too long so
             // null terminate in the end just to be sure
-            data->commonPrefix[CONSOLE_BUFFER_SCREEN - 1] = 0;
+            data->commonPrefix[CONSOLE_OPTIONS_SIZE - 1] = 0;
         }
         else
         {
@@ -1337,21 +1576,19 @@ static void addTabCompleteOption(TabCompleteData* data, const char* option)
         // The option matches the incomplete word, add it to the list.
         // the last parameter of strcat is the maximum number of characters to be
         // copied, and it adds a null terminator in the end. data->options having
-        // capacity CONSOLE_BUFFER_SCREEN, we can append CONSOLE_BUFFER_SCREEN -
+        // capacity CONSOLE_OPTIONS_SIZE, we can append CONSOLE_OPTIONS_SIZE -
         // strlen(data->options) - 1 characters to its end at most
-        strncat(data->options, option, CONSOLE_BUFFER_SCREEN - strlen(data->options) - 1);
-        strncat(data->options, " ", CONSOLE_BUFFER_SCREEN - strlen(data->options) - 1);
+        strncat(data->options, option, CONSOLE_OPTIONS_SIZE - strlen(data->options) - 1);
+        strncat(data->options, " ", CONSOLE_OPTIONS_SIZE - strlen(data->options) - 1);
     }
 }
 
 // Used to show tab-complete options, for example.
 static void provideHint(Console* console, const char* hint)
 {
-    char* input = malloc(CONSOLE_BUFFER_SCREEN);
-    strncpy(input, console->input.text, CONSOLE_BUFFER_SCREEN);
-    // strncpy does not null-terminate if the source string is too long so
-    // null terminate in the end just to be sure
-    input[CONSOLE_BUFFER_SCREEN - 1] = 0;
+    const s32 length = (s32)strlen(console->input.text);
+    char* input = malloc(length + 1);
+    memcpy(input, console->input.text, length + 1);
 
     printLine(console);
     printBack(console, hint);
@@ -1486,15 +1723,12 @@ typedef struct
     s32 count;
 } PrintFileNameData;
 
-static bool printFilename(const char* name, const char* title, const char* hash, s32 id, void* ctx, bool dir)
+static bool printFilename(const fs_item* item, void* ctx)
 {
-    (void)hash;
-    (void)id;
-    (void)title;
     PrintFileNameData* data = ctx;
 
     data->items = realloc(data->items, (data->count + 1) * sizeof *data->items);
-    data->items[data->count++] = (FileItem){strdup(name), dir};
+    data->items[data->count++] = (FileItem){strdup(item->name), item->dir};
 
     return true;
 }
@@ -1524,10 +1758,18 @@ static inline int itemcmp(const void* a, const void* b)
     return casecmp(item1->name, item2->name);
 }
 
-static void onDirDone(void* ctx)
+static void onDirDone(const fs_usage* usage, fs_result result, void* ctx)
 {
     PrintFileNameData* data = ctx;
     Console* console = data->console;
+
+    if(result.code != FS_OK)
+    {
+        printFsError(console, result);
+        free(ctx);
+        commandDone(console);
+        return;
+    }
 
     qsort(data->items, data->count, sizeof *data->items, itemcmp);
 
@@ -1547,14 +1789,17 @@ static void onDirDone(void* ctx)
         free((void*)item->name);
     }
 
-    if(data->count == 0)
+    // The demo writes the working directory's files directly: only a local folder takes it.
+    if(data->count == 0 && fs_isdir(tic_fs_path(console->fs, "")))
     {
         printBack(console, "\n\nuse ");
         printFront(console, "DEMO");
         printBack(console, " command to install demo carts");
     }
-    else
-        free(data->items);
+
+    free(data->items);
+
+    printFsUsage(console, usage);
 
     printLine(console);
     commandDone(console);
@@ -1566,19 +1811,26 @@ typedef struct
 {
     Console* console;
     char* name;
+    bool absolute;
 } ChangeDirData;
 
-static void onChangeDirectoryDone(bool dir, void* data)
+static void onChangeDirectoryDone(const fs_item* item, fs_result result, void* data)
 {
     ChangeDirData* changeDirData = data;
     Console* console = changeDirData->console;
 
-    if(dir)
+    if(result.code != FS_OK)
+        printFsError(console, result);
+    else if(!item->dir)
+        printError(console, "\nnot a folder");
+    else
     {
+        // An absolute name enters a mount: the cwd is the root, then the name.
+        if(changeDirData->absolute)
+            tic_fs_homedir(console->fs);
+
         tic_fs_changedir(console->fs, changeDirData->name);
     }
-    else
-        printBack(console, "\ndir doesn't exist");
 
     free(changeDirData->name);
     free(changeDirData);
@@ -1602,8 +1854,24 @@ static void onChangeDirectory(Console* console)
         }
         else
         {
-            ChangeDirData data = {console, strdup(param)};
-            tic_fs_isdir_async(console->fs, param, onChangeDirectoryDone, MOVE(data));
+            ChangeDirData* data = malloc(sizeof(ChangeDirData));
+
+            if(!data)
+            {
+                printError(console, "\nout of memory");
+                printLine(console);
+                commandDone(console);
+                return;
+            }
+
+            bool absolute = param[0] == '/';
+            const char* name = absolute ? param + 1 : param;
+
+            *data = (ChangeDirData){console, strdup(name), absolute};
+            fsBegin(console);
+
+            // The stat sees the absolute spelling: the mount name is root-level.
+            tic_fs_stat(console->fs, absolute ? param : name, onChangeDirectoryDone, data);
             return;
         }
     }
@@ -1615,30 +1883,53 @@ static void onChangeDirectory(Console* console)
     commandDone(console);
 }
 
+typedef struct
+{
+    Console* console;
+    char name[TICNAME_MAX];
+} MakeDirData;
+
+static void onMakeDirectoryDone(fs_result result, void* data)
+{
+    MakeDirData* mkdir = data;
+    Console* console = mkdir->console;
+
+    if(result.code == FS_OK)
+    {
+        char msg[TICNAME_MAX + sizeof "\ncreated [] folder :)"];
+        sprintf(msg, "\ncreated [%s] folder :)", mkdir->name);
+        printBack(console, msg);
+    }
+    else
+        printFsError(console, result);
+
+    free(mkdir);
+    commandDone(console);
+}
+
 static void onMakeDirectory(Console* console)
 {
     if(console->desc->count)
     {
-        char msg[TICNAME_MAX];
-        const char* param = console->desc->params->key;
+        MakeDirData* data = malloc(sizeof(MakeDirData));
 
-        if(tic_fs_exists(console->fs, param))
+        if(!data)
         {
-            sprintf(msg, "\nerror, [%s] already exists :(", param);
-            printError(console, msg);
+            printError(console, "\nout of memory");
+            printLine(console);
             commandDone(console);
             return;
         }
 
-        sprintf(msg, "\ncreated [%s] folder :)", param);
+        *data = (MakeDirData){.console = console};
+        snprintf(data->name, sizeof data->name, "%s", console->desc->params->key);
 
-        printBack(console, tic_fs_makedir(console->fs, param)
-                               ? "\nerror, dir not created :("
-                               : msg);
+        fsBegin(console);
+        tic_fs_mkdir(console->fs, data->name, onMakeDirectoryDone, data);
+        return;
     }
-    else
-        printError(console, "\ninvalid dir name");
 
+    printError(console, "\ninvalid dir name");
     commandDone(console);
 }
 
@@ -1647,7 +1938,18 @@ static void onDirCommand(Console* console)
     printLine(console);
 
     PrintFileNameData data = {.console = console};
-    tic_fs_enum(console->fs, printFilename, onDirDone, MOVE(data));
+    fsBegin(console);
+    tic_fs_list(console->fs, "", printFilename, onDirDone, MOVE(data));
+}
+
+static void onFolderDone(fs_result result, void* data)
+{
+    Console* console = data;
+
+    if(result.code != FS_OK)
+        printFsError(console, result);
+
+    commandDone(console);
 }
 
 static void onFolderCommand(Console* console)
@@ -1656,15 +1958,16 @@ static void onFolderCommand(Console* console)
     printBack(console, "\nStorage path:\n");
     printFront(console, tic_fs_pathroot(console->fs, ""));
 
-    tic_fs_openfolder(console->fs);
-
-    commandDone(console);
+    fsBegin(console);
+    tic_fs_openfolder(console->fs, "", onFolderDone, console);
 }
 
 static void onClsCommand(Console* console)
 {
     memset(console->text, 0, CONSOLE_BUFFER_SIZE);
     memset(console->color, TIC_COLOR_BG, CONSOLE_BUFFER_SIZE);
+
+    console_clear_errors(console);
 
     ZEROMEM(console->scroll);
     ZEROMEM(console->cursor);
@@ -1688,7 +1991,7 @@ static void onInstallDemosCommand(Console* console)
         {
             for(const struct tic_demo* demo = ln->demos; demo && demo->data; demo++)
             {
-                tic_fs_save(fs, demo->name, data, tic_tool_unzip(data, TIC_CART_SAVE_SIZE, demo->data, demo->size), true);
+                fs_write(tic_fs_path(fs, demo->name), data, tic_tool_unzip(data, TIC_CART_SAVE_SIZE, demo->data, demo->size));
                 printFront(console, demo->name);
                 printLine(console);
             }
@@ -1704,7 +2007,7 @@ static void onInstallDemosCommand(Console* console)
             // having a Mark is not mandatory
             if(ln->mark.data != NULL)
             {
-                tic_fs_save(fs, ln->mark.name, data, tic_tool_unzip(data, TIC_CART_SAVE_SIZE, ln->mark.data, ln->mark.size), true);
+                fs_write(tic_fs_path(fs, ln->mark.name), data, tic_tool_unzip(data, TIC_CART_SAVE_SIZE, ln->mark.data, ln->mark.size));
                 printFront(console, Bunny);
                 printFront(console, "/");
                 printFront(console, ln->mark.name);
@@ -1759,6 +2062,9 @@ static void onConfigCommand(Console* console)
                     return;
                 }
             }
+
+            printError(console, "\nunknown parameter:\n");
+            printError(console, console->desc->params[1].key);
         }
         else
         {
@@ -1803,8 +2109,8 @@ static void onFileImported(Console* console, const char* filename, bool result)
     }
     else
     {
-        char buf[TICNAME_MAX + sizeof "error:  not imported :("];
-        sprintf(buf, "error: %s not imported :(", filename);
+        char buf[TICNAME_MAX + 64];
+        snprintf(buf, sizeof buf, "error: %s not imported :(", filename);
         printError(console, buf);
     }
 
@@ -1965,26 +2271,39 @@ static void onImport_code(Console* console, const char* name, const void* buffer
 static void onImport_screen(Console* console, const char* name, const void* buffer, s32 size, ImportParams params)
 {
     png_buffer png = {(u8*)buffer, size};
-    bool error = true;
-
     png_img img = png_read(png, NULL);
 
-    if(img.data) SCOPE(free(img.data))
-        {
-            if(img.width == TIC80_WIDTH && img.height == TIC80_HEIGHT)
-            {
-                tic_bank* bank = getBank(console, params.bank);
-                const tic_palette* pal = getPalette(console, params.bank, params.vbank);
+    if(!img.data)
+    {
+        char msg[TICNAME_MAX + 64];
+        snprintf(msg, sizeof msg, "error: %s is not a valid PNG file", name);
+        printNewLine(console);
+        printError(console, msg);
+        commandDone(console);
+        return;
+    }
 
-                s32 i = 0;
-                for(const png_rgba *pix = img.pixels, *end = pix + (TIC80_WIDTH * TIC80_HEIGHT); pix < end; pix++)
-                    tic_tool_poke4(bank->screen.data, i++, (u8)(tic_nearest_color(pal->colors, (tic_rgb*)pix, TIC_PALETTE_SIZE)));
+    if(img.width != TIC80_WIDTH || img.height != TIC80_HEIGHT)
+    {
+        char msg[TICNAME_MAX + 64];
+        snprintf(msg, sizeof msg, "error: %s is %dx%d, need %dx%d", name, img.width, img.height, TIC80_WIDTH, TIC80_HEIGHT);
+        printNewLine(console);
+        printError(console, msg);
+        commandDone(console);
+        free(img.data);
+        return;
+    }
 
-                error = false;
-            }
-        }
+    tic_bank* bank = getBank(console, params.bank);
+    const tic_palette* pal = getPalette(console, params.bank, params.vbank);
 
-    onFileImported(console, name, !error);
+    s32 i = 0;
+    for(const png_rgba *pix = img.pixels, *end = pix + (TIC80_WIDTH * TIC80_HEIGHT); pix < end; pix++)
+        tic_tool_poke4(bank->screen.data, i++, (u8)(tic_nearest_color(pal->colors, (tic_rgb*)pix, TIC_PALETTE_SIZE)));
+
+    free(img.data);
+
+    onFileImported(console, name, true);
 }
 
 static void onImportCommand(Console* console)
@@ -2005,7 +2324,7 @@ static void onImportCommand(Console* console)
 
         const char* filename = console->desc->params[1].key;
         s32 size = 0;
-        const void* data = tic_fs_load(console->fs, filename, &size);
+        const void* data = fs_read(tic_fs_path(console->fs, filename), &size);
 
         if(data) SCOPE(free((void*)data))
             {
@@ -2031,8 +2350,8 @@ static void onImportCommand(Console* console)
             }
         else
         {
-            char msg[TICNAME_MAX];
-            sprintf(msg, "\nerror, %s file not loaded", filename);
+            char msg[TICNAME_MAX + 64];
+            snprintf(msg, sizeof msg, "\nerror, %s file not loaded", filename);
             printError(console, msg);
             commandDone(console);
             return;
@@ -2048,6 +2367,36 @@ static void onImportCommand(Console* console)
     }
 }
 
+// An export that writes over a cartridge destroys it on disk: a .tic is one,
+// and so is the file the console loaded, a PNG cart included (#2508).
+static bool isCartTarget(Console* console, const char* name)
+{
+    if(*console->loadedName && casecmp(name, console->loadedName) == 0)
+        return true;
+
+    const size_t len = strlen(name);
+    const size_t ext = STRLEN(CART_EXT);
+
+    return len >= ext && casecmp(name + len - ext, CART_EXT) == 0;
+}
+
+// Exports and demos write the working directory's file directly, outside the
+// editor's asynchronous save.
+static bool saveWorkingFile(Console* console, const char* name, const void* data, s32 size)
+{
+    // The final name, after the handler's own extension: a sprites export
+    // named `game` writes `game.png`, the loaded PNG cart (#2508).
+    if(isCartTarget(console, name))
+    {
+        char message[TICNAME_MAX * 2];
+        snprintf(message, sizeof message, "\nerror: %s is a cartridge, not an export target.", name);
+        printError(console, message);
+        return false;
+    }
+
+    return fs_write(tic_fs_path(console->fs, name), data, size);
+}
+
 static void onFileExported(Console* console, const char* filename, bool result)
 {
     // The export may have waited on the network: its own line is where this
@@ -2061,8 +2410,8 @@ static void onFileExported(Console* console, const char* filename, bool result)
     }
     else
     {
-        char buf[TICNAME_MAX + sizeof "error:  not exported :("];
-        sprintf(buf, "error: %s not exported :(", filename);
+        char buf[TICNAME_MAX + 64];
+        snprintf(buf, sizeof buf, "error: %s not exported :(", filename);
         printError(console, buf);
     }
 
@@ -2092,18 +2441,35 @@ static void exportSprites(Console* console, const char* filename, tic_tile* base
 
         SCOPE(free(png.data))
         {
-            onFileExported(console, filename, tic_fs_save(console->fs, filename, png.data, png.size, true));
+            onFileExported(console, filename, saveWorkingFile(console, filename, png.data, png.size));
         }
     }
 }
+
+#define EXPORT_ATTEMPTS 3
 
 typedef struct
 {
     Console* console;
     char filename[TICNAME_MAX];
+    char url[TICNAME_MAX];     // the request a failure repeats
+    net_get_callback callback; // its callback, the stage the export is on
+    s32 attempts;
     void* stub; // the stub zip, held until the export page arrives
     s32 stubSize;
 } GameExportData;
+
+// A download failure is often sporadic: repeat the same request, and report
+// the error only when the attempts are spent.
+static bool retryExport(GameExportData* data)
+{
+    if(data->attempts >= EXPORT_ATTEMPTS)
+        return false;
+
+    data->attempts++;
+    tic_net_get(data->console->net, data->url, data->callback, data);
+    return true;
+}
 
 static void onExportGet(const net_get_data* data)
 {
@@ -2138,6 +2504,9 @@ static void onExportGet(const net_get_data* data)
         }
         break;
         case net_get_error:
+            if(retryExport(exportData))
+                break;
+
             printNewLine(console);
             printError(console, "file downloading error :(");
             commandDone(console);
@@ -2184,7 +2553,7 @@ static void exportGame(Console* console, const char* name, const char* system, n
 {
     (void)params;
     printLine(console);
-    GameExportData data = {.console = console};
+    GameExportData data = {.console = console, .callback = callback, .attempts = 1};
     strcpy(data.filename, name);
 
     // The directory this build's assets live in: a release asks for its tag
@@ -2201,17 +2570,24 @@ static void exportGame(Console* console, const char* name, const char* system, n
         strcat(url, tic_get_script(console->tic)->name);
 #endif
 
+    strcpy(data.url, url);
     tic_net_get(console->net, url, callback, MOVE(data));
 }
 
 static bool canExportNativeFromLocalTemplate(const char* system)
 {
 #if defined(__TIC_WINDOWS__)
-    return strcmp(system, "win") == 0;
+    // A signed client cannot be a template: appending the cart invalidates
+    // its signature. Windows native exports always come from the server.
+    (void)system;
+    return false;
 #elif defined(__TIC_LINUX__)
     return strcmp(system, "linux") == 0;
 #elif defined(__TIC_MACOSX__)
-    return strcmp(system, "mac") == 0;
+    // A signed bundle cannot be a template: appending the cart invalidates
+    // its signature. macOS native exports always come from the server.
+    (void)system;
+    return false;
 #else
     (void)system;
     return false;
@@ -2379,6 +2755,9 @@ static void onHtmlPageGet(const net_get_data* data)
     // the freed struct (a 404 on the page, or an offline run, is enough).
     if(data->type == net_get_error)
     {
+        if(retryExport(exportData))
+            return;
+
         printNewLine(console);
         printError(console, "file downloading error :(");
         commandDone(console);
@@ -2492,6 +2871,9 @@ static void onHtmlExportGet(const net_get_data* data)
             // the stubs come from — rewritten for the game, and written into
             // the zip as index.html, which is the name a host serves.
             char url[TICNAME_MAX] = "/js/" TIC_VERSION_DIR "/index.html";
+            strcpy(exportData->url, url);
+            exportData->callback = onHtmlPageGet;
+            exportData->attempts = 1;
             tic_net_get(console->net, url, onHtmlPageGet, exportData);
         }
         break;
@@ -2502,7 +2884,7 @@ static void onHtmlExportGet(const net_get_data* data)
 
 static const char* getFilename(const char* filename, const char* ext)
 {
-    if(strcmp(filename + strlen(filename) - strlen(ext), ext) == 0)
+    if(tic_tool_has_ext(filename, ext))
         return filename;
 
     static char Name[TICNAME_MAX];
@@ -2532,7 +2914,13 @@ static void onExport_mac(Console* console, const char* param, const char* filena
 {
     (void)param;
     // arm64 is the default mac target now; the legacy x64 build is macintel.
+    // The local template is gone on macOS, so an Intel client asks the server
+    // for the x64 stub it used to append to itself.
+#if defined(__TIC_MACOSX__) && defined(__x86_64__)
+    exportNativeGame(console, filename, "macintel", params);
+#else
     exportNativeGame(console, filename, "mac", params);
+#endif
 }
 
 static void onExport_macintel(Console* console, const char* param, const char* filename, ExportParams params)
@@ -2566,7 +2954,7 @@ static void onExport_binary(Console* console, const char* param, const char* pat
     {
         memcpy(buffer, binary->data, binary->size);
 
-        onFileExported(console, filename, tic_fs_save(console->fs, filename, buffer, binary->size, true));
+        onFileExported(console, filename, saveWorkingFile(console, filename, buffer, binary->size));
     }
 }
 
@@ -2592,7 +2980,7 @@ static void onExport_map(Console* console, const char* param, const char* path, 
         tic_map* map = &getBank(console, params.bank)->map;
         memcpy(buffer, map->data, Size);
 
-        onFileExported(console, filename, tic_fs_save(console->fs, filename, buffer, Size, true));
+        onFileExported(console, filename, saveWorkingFile(console, filename, buffer, Size));
     }
 }
 
@@ -2635,7 +3023,7 @@ static void onExport_mapimg(Console* console, const char* param, const char* pat
 
         SCOPE(free(png.data))
         {
-            onFileExported(console, filename, tic_fs_save(console->fs, filename, png.data, png.size, true));
+            onFileExported(console, filename, saveWorkingFile(console, filename, png.data, png.size));
         }
     }
 }
@@ -2696,7 +3084,7 @@ static void onExport_screen(Console* console, const char* param, const char* nam
 
         SCOPE(free(png.data))
         {
-            onFileExported(console, filename, tic_fs_save(console->fs, filename, png.data, png.size, true));
+            onFileExported(console, filename, saveWorkingFile(console, filename, png.data, png.size));
         }
     }
 }
@@ -2718,6 +3106,15 @@ static void onExportCommand(Console* console)
         }
 
         const char* filename = console->desc->params[1].key;
+
+        if(isCartTarget(console, filename))
+        {
+            char message[TICNAME_MAX * 2];
+            snprintf(message, sizeof message, "\nerror: %s is a cartridge, not an export target.", filename);
+            printError(console, message);
+            commandDone(console);
+            return;
+        }
 
         static const struct Handler
         {
@@ -2751,34 +3148,53 @@ const char* readMetatag(const char* code, const char* tag, const char* comment);
 
 static void onSaved(Console* console, const ConsoleAnswer* answer)
 {
-    if(answer->save == CART_SAVE_OK)
+    if(answer->result.code == FS_OK)
     {
         printBack(console, "\ncart ");
         printFront(console, answer->name);
         printBack(console, " saved!\n");
+
+        // The shelf answers its status and the account's usage with the save.
+        if(answer->result.message)
+        {
+            printBack(console, answer->result.message);
+            printLine(console);
+        }
     }
-    else if(answer->save == CART_SAVE_MISSING_NAME)
-        printBack(console, "\ncart name is missing\n");
     else
-        printBack(console, "\ncart saving error");
+        printFsError(console, answer->result);
 
     commandDone(console);
+}
+
+static void askSave(Console* console, const char* name)
+{
+    console->ask = (ConsoleAsk){.kind = CONSOLE_ASK_CART_SAVE, .name = name};
+    console->onAnswer = onSaved;
 }
 
 static void onSaveCommandConfirmed(Console* console, const void* data)
 {
     (void)data;
-    console->ask = (ConsoleAsk){.kind = CONSOLE_ASK_CART_SAVE, .name = console->desc->count ? console->desc->params->key : NULL};
-    console->onAnswer = onSaved;
+    askSave(console, console->desc->count ? console->desc->params->key : NULL);
 }
 
-static void onSaveCommand(Console* console)
+typedef struct
 {
-    const char* param = console->desc->count ? console->desc->params->key : NULL;
+    Console* console;
+    char param[TICNAME_MAX];
+    char cart[TICNAME_MAX];
+    bool checkedCart;
+} SaveCheckData;
 
-    if(param && strlen(param) &&
-       (tic_fs_exists(console->fs, param) ||
-        tic_fs_exists(console->fs, tic_tool_cart_name(param))))
+static void onSaveChecked(const fs_item* item, fs_result result, void* data)
+{
+    (void)item;
+
+    SaveCheckData* check = data;
+    Console* console = check->console;
+
+    if(result.code == FS_OK)
     {
         static const char* Rows[] =
             {
@@ -2788,11 +3204,63 @@ static void onSaveCommand(Console* console)
             };
 
         confirmCommand(console, Rows, COUNT_OF(Rows), onSaveCommandConfirmed, NULL);
+        free(check);
+        return;
     }
+
+    // A mount without the stat operation cannot answer the overwrite
+    // question; the server's answer reports create versus replace.
+    if(result.code == FS_UNSUPPORTED)
+    {
+        askSave(console, console->desc->count ? console->desc->params->key : NULL);
+        free(check);
+        return;
+    }
+
+    if(result.code == FS_NOT_FOUND && !check->checkedCart && strcmp(check->param, check->cart) != 0)
+    {
+        check->checkedCart = true;
+        tic_fs_stat(console->fs, check->cart, onSaveChecked, check);
+        return;
+    }
+
+    if(result.code == FS_NOT_FOUND)
+        askSave(console, console->desc->count ? console->desc->params->key : NULL);
     else
     {
-        onSaveCommandConfirmed(console, NULL);
+        printFsError(console, result);
+        commandDone(console);
     }
+
+    free(check);
+}
+
+static void onSaveCommand(Console* console)
+{
+    const char* param = console->desc->count ? console->desc->params->key : NULL;
+
+    if(param && strlen(param))
+    {
+        SaveCheckData* check = calloc(1, sizeof(SaveCheckData));
+
+        if(!check)
+        {
+            printError(console, "\nout of memory");
+            printLine(console);
+            commandDone(console);
+            return;
+        }
+
+        check->console = console;
+        snprintf(check->param, sizeof check->param, "%s", param);
+        snprintf(check->cart, sizeof check->cart, "%s", tic_tool_cart_name(param));
+
+        fsBegin(console);
+        tic_fs_stat(console->fs, check->param, onSaveChecked, check);
+        return;
+    }
+
+    onSaveCommandConfirmed(console, NULL);
 }
 
 static void onRunCommand(Console* console)
@@ -2859,35 +3327,79 @@ static void onEvalCommand(Console* console)
     commandDone(console);
 }
 
-static void onDelCommandConfirmed(Console* console, const void* data)
+typedef struct
 {
-    (void)data;
-    if(console->desc->count)
+    Console* console;
+    char name[TICNAME_MAX];
+    bool dir;
+} DeleteData;
+
+static void onDeleteDone(fs_result result, void* data)
+{
+    DeleteData* del = data;
+    Console* console = del->console;
+
+    if(result.code == FS_OK)
     {
-        if(tic_fs_ispubdir(console->fs))
+        printBack(console, del->dir ? "\ndir successfully deleted" : "\nfile successfully deleted");
+
+        // The shelf answers the account's usage with the delete.
+        if(result.message)
         {
-            printError(console, "\naccess denied");
-        }
-        else
-        {
-            const char* param = console->desc->params->key;
-            if(tic_fs_isdir(console->fs, param))
-            {
-                printBack(console, tic_fs_deldir(console->fs, param)
-                                       ? "\ndir not deleted"
-                                       : "\ndir successfully deleted");
-            }
-            else
-            {
-                printBack(console, tic_fs_delfile(console->fs, param)
-                                       ? "\nfile not deleted"
-                                       : "\nfile successfully deleted");
-            }
+            printLine(console);
+            printBack(console, result.message);
         }
     }
     else
-        printBack(console, "\nname is missing");
+        printFsError(console, result);
 
+    commandDone(console);
+    free(del);
+}
+
+static void onDeleteStat(const fs_item* item, fs_result result, void* data)
+{
+    DeleteData* del = data;
+
+    // A mount without the stat operation still lets the delete answer; a
+    // missing file keeps the stat's answer, as it always did.
+    if(result.code != FS_OK && result.code != FS_UNSUPPORTED)
+    {
+        printFsError(del->console, result);
+        commandDone(del->console);
+        free(del);
+        return;
+    }
+
+    del->dir = result.code == FS_OK ? item->dir : false;
+    tic_fs_delete(del->console->fs, del->name, onDeleteDone, del);
+}
+
+static void onDelCommandConfirmed(Console* console, const void* data)
+{
+    (void)data;
+
+    if(console->desc->count)
+    {
+        DeleteData* del = malloc(sizeof(DeleteData));
+
+        if(!del)
+        {
+            printError(console, "\nout of memory");
+            printLine(console);
+            commandDone(console);
+            return;
+        }
+
+        *del = (DeleteData){.console = console};
+        snprintf(del->name, sizeof del->name, "%s", console->desc->params->key);
+
+        fsBegin(console);
+        tic_fs_stat(console->fs, del->name, onDeleteStat, del);
+        return;
+    }
+
+    printBack(console, "\nname is missing");
     commandDone(console);
 }
 
@@ -2903,6 +3415,8 @@ static void onDelCommand(Console* console)
 }
 
 #if defined(CAN_ADDGET_FILE)
+
+#if defined(__EMSCRIPTEN__)
 
 static void onAddFile(Console* console, const char* name, const u8* buffer, s32 size)
 {
@@ -2939,8 +3453,11 @@ EMSCRIPTEN_KEEPALIVE void tic80_add_file(Console* console, const char* name, con
     onAddFile(console, name, buffer, size);
 }
 
+#endif
+
 static void onAddCommand(Console* console)
 {
+#if defined(__EMSCRIPTEN__)
     // clang-format off
     EM_ASM_
     ({
@@ -2966,6 +3483,15 @@ static void onAddCommand(Console* console)
         });
     }, console);
     // clang-format on
+#elif defined(__ANDROID__)
+    // The picker copies the file itself, so the command is done here.
+    if(tic_sys_add_file())
+        printBack(console, "\nchoose a file to add");
+    else
+        printError(console, "\nerror: no file picker :(");
+
+    commandDone(console);
+#endif
 }
 
 static void onGetCommand(Console* console)
@@ -2975,11 +3501,13 @@ static void onGetCommand(Console* console)
         const char* name = console->desc->params->key;
         const char* path = tic_fs_path(console->fs, name);
 
-        if(fs_exists(path))
+        // A directory opens and reads on Unix, and the bytes are not a file.
+        if(!tic_fs_isdir(console->fs, name) && fs_exists(path))
         {
             s32 size = 0;
             void* buffer = fs_read(path, &size);
 
+#if defined(__EMSCRIPTEN__)
             // clang-format off
             EM_ASM_
             ({
@@ -2989,6 +3517,21 @@ static void onGetCommand(Console* console)
                 Module.saveAs(blob, name);
             }, name, buffer, size);
             // clang-format on
+#elif defined(__ANDROID__)
+            if(tic_sys_get_file(name, buffer, size))
+            {
+                printLine(console);
+                printFront(console, name);
+                printBack(console, " saved to Download/TIC-80 :)");
+            }
+            else
+            {
+                printError(console, "\nerror: ");
+                printError(console, name);
+                printError(console, " not saved :(");
+            }
+#endif
+            free(buffer);
         }
         else
         {
@@ -3003,6 +3546,147 @@ static void onGetCommand(Console* console)
     commandDone(console);
 }
 
+#endif
+
+#if !defined(__EMSCRIPTEN__)
+static void onLoginAnswer(account_pairing_state state, const char* text, void* data)
+{
+    Console* console = data;
+
+    switch(state)
+    {
+        case account_pairing_code:
+        {
+            char buffer[512];
+            snprintf(buffer, sizeof buffer, "%s", text ? text : "");
+
+            char* code = strchr(buffer, '\n');
+            if(code)
+                *code++ = '\0';
+
+            memset(&console->login, 0, sizeof console->login);
+
+            // Where the platform has a browser, the code rides in the link and
+            // one click finishes the pairing. Otherwise both are shown.
+            char target[768];
+
+#if CAN_OPEN_URL
+            if(code && code[0])
+            {
+                snprintf(target, sizeof target, "%s%scode=%s", buffer, strchr(buffer, '?') ? "&" : "?", code);
+                code = NULL;
+            }
+            else
+#endif
+                snprintf(target, sizeof target, "%s", buffer);
+
+            // Both texts are the server's: copy what fits and print the copy.
+            s32 urlLength = snprintf(console->login.url, sizeof console->login.url, "%.*s",
+                                     (s32)sizeof console->login.url - 1, target);
+
+            printBack(console, "\nopen");
+
+            // A link that does not fit after the word moves to a fresh line
+            // first, so the recorded block starts where the link is drawn.
+            bool ownLine = urlLength >= CONSOLE_BUFFER_WIDTH - (console->cursor.pos.x + 1);
+
+            printBack(console, ownLine ? "\n" : " ");
+            console->login.urlBlock = cursorOffset(console);
+            console->login.urlSize = urlLength;
+            consolePrint(console, console->login.url, CONSOLE_LINK_TEXT_COLOR);
+            printLine(console);
+
+            if(code && code[0])
+            {
+                s32 codeLength = snprintf(console->login.code, sizeof console->login.code, "%.*s",
+                                          (s32)sizeof console->login.code - 1, code);
+
+                printBack(console, "\nenter the code ");
+                console->login.codeBlock = cursorOffset(console);
+                console->login.codeSize = codeLength;
+                printFront(console, console->login.code);
+                printLine(console);
+            }
+
+            printBack(console, "\npress ESC to cancel\n");
+            break;
+        }
+        case account_pairing_approved:
+            printBack(console, "\nsigned in as ");
+            printFront(console, text ? text : "");
+            printLine(console);
+            break;
+        case account_pairing_denied:
+            printError(console, "\nthe pairing was denied\n");
+            break;
+        case account_pairing_expired:
+            printError(console, "\nthe code expired, run `login` again\n");
+            break;
+        case account_pairing_error:
+            printBack(console, "\n");
+            printError(console, text && text[0] ? text : "the network is unavailable");
+            printBack(console, "\n");
+            break;
+    }
+
+    // The code is the pairing's first answer, not its end: the command stays
+    // pending until the member approves, denies, or presses ESC.
+    if(console->loginPending && state != account_pairing_code)
+    {
+        console->loginPending = false;
+        commandDone(console);
+    }
+}
+
+static void onLoginCommand(Console* console)
+{
+    if(!console->account)
+    {
+        printError(console, "\naccount is not available\n");
+        commandDone(console);
+        return;
+    }
+
+    if(tic_account_signedin(console->account))
+    {
+        printBack(console, "\nalready signed in as ");
+        printFront(console, tic_account_user(console->account));
+        printLine(console);
+        commandDone(console);
+        return;
+    }
+
+    memset(&console->login, 0, sizeof console->login);
+    console->loginPending = true;
+
+    if(!tic_account_login(console->account, onLoginAnswer, console))
+    {
+        console->loginPending = false;
+        printBack(console, "\na pairing is already running, press ESC to cancel\n");
+        commandDone(console);
+    }
+}
+
+static void onLogoutCommand(Console* console)
+{
+    if(!console->account || !tic_account_signedin(console->account))
+    {
+        printBack(console, "\nnot signed in\n");
+    }
+    else
+    {
+        tic_account_logout(console->account);
+        printBack(console, "\nsigned out\n");
+    }
+
+    commandDone(console);
+}
+
+// The pairing's message is clickable while the pairing runs.
+static bool loginLinkActive(Console* console)
+{
+    return console->account && tic_account_login_active(console->account);
+}
 #endif
 
 // Declare this here to resolve a cyclic dependency with COMMANDS_LIST.
@@ -3029,7 +3713,7 @@ static const char HelpUsage[] = "help [<text>"
 #define ADDGET_FILE(macro)                                                              \
     macro("add",                                                                        \
         NULL,                                                                           \
-        "Upload file to the browser local storage.",                                    \
+        "Add a file to the TIC-80 folder.",                                             \
         NULL,                                                                           \
         onAddCommand,                                                                   \
         NULL,                                                                           \
@@ -3037,7 +3721,7 @@ static const char HelpUsage[] = "help [<text>"
                                                                                         \
     macro("get",                                                                        \
         NULL,                                                                           \
-        "Download file from the browser local storage.",                                \
+        "Save a file out of the TIC-80 folder.",                                        \
         "get <file>",                                                                   \
         onGetCommand,                                                                   \
         tabCompleteFiles,                                                               \
@@ -3057,6 +3741,61 @@ static const char HelpUsage[] = "help [<text>"
 // clang-format on
 #else
 #define SURF_CMD(macro)
+#endif
+
+// The account commands are a native-build feature: the web IDE's own change
+// decides between the pairing and the site session (shelf spec).
+#if !defined(__EMSCRIPTEN__)
+// clang-format off
+#define ACCOUNT_CMDS(macro)                                                             \
+    macro("login",                                                                      \
+        NULL,                                                                           \
+        "Sign in to your TIC-80 account.\n"                                            \
+        "Open the printed page on a phone or a PC and approve the code.",               \
+        NULL,                                                                           \
+        onLoginCommand,                                                                 \
+        NULL,                                                                           \
+        NULL)                                                                           \
+                                                                                        \
+    macro("logout",                                                                     \
+        NULL,                                                                           \
+        "Sign out of your TIC-80 account.",                                             \
+        NULL,                                                                           \
+        onLogoutCommand,                                                                \
+        NULL,                                                                           \
+        NULL)
+// clang-format on
+#else
+// The web IDE signs in through the site: `login` opens the site's page, and
+// the site's nav owns sign-out.
+static void onWebLoginCommand(Console* console)
+{
+    // A home-screen app has its own cookie jar: a new window would sign in Safari, not the app.
+    // clang-format off
+    EM_ASM({
+        if(navigator.standalone)
+        {
+            var next = location.pathname + location.search;
+            location.assign('/signin?next=' + encodeURIComponent(next));
+        }
+        else
+            window.open('/signin', '_blank');
+    });
+    // clang-format on
+    printBack(console, "\nsign in on tic80.com\n");
+    commandDone(console);
+}
+
+// clang-format off
+#define ACCOUNT_CMDS(macro)                                                             \
+    macro("login",                                                                      \
+        NULL,                                                                           \
+        "Sign in to tic80.com: open the site's sign-in page.",                          \
+        NULL,                                                                           \
+        onWebLoginCommand,                                                              \
+        NULL,                                                                           \
+        NULL)
+// clang-format on
 #endif
 
 // clang-format off
@@ -3235,6 +3974,8 @@ static const char HelpUsage[] = "help [<text>"
                                                                                         \
     SURF_CMD(macro)                                                                     \
                                                                                         \
+    ACCOUNT_CMDS(macro)                                                                 \
+                                                                                        \
     macro("menu",                                                                       \
         NULL,                                                                           \
         "Show menu where you can setup video, sound and input options.",                \
@@ -3351,12 +4092,12 @@ static const RamRow RamRows[] =
         {offsetof(tic_ram, stereo), "STEREO VOLUME"},
         {offsetof(tic_ram, persistent), "PERSISTENT MEMORY"},
         {offsetof(tic_ram, flags), "SPRITE FLAGS"},
-        {offsetof(tic_ram, font.regular), "FONT"},
-        {offsetof(tic_ram, font.regular.params), "FONT PARAMS"},
-        {offsetof(tic_ram, font.alt), "ALT FONT"},
-        {offsetof(tic_ram, font.alt.params), "ALT FONT PARAMS"},
+        {offsetof(tic_ram, font), "FONT"},
+        {offsetof(tic_ram, font.params), "FONT PARAMS"},
         {offsetof(tic_ram, mapping), "BUTTONS MAPPING"},
         {offsetof(tic_ram, pcm), "PCM SAMPLES"},
+        {offsetof(tic_ram, fontAlt), "ALT FONT"},
+        {offsetof(tic_ram, fontAlt.params), "ALT FONT PARAMS"},
         {offsetof(tic_ram, free), "** RESERVED **"},
         {TIC_RAM_SIZE, ""},
 };
@@ -3475,19 +4216,53 @@ static const KeyRow KeyRows[] =
         {94, "NUMPERIOD"},
 };
 
+// The RAM/VRAM tables share one 37-column layout: 7 / 19 / 7, a cell a glyph.
+// The pieces are the collection's double-line characters, so the source shows
+// the table; the cells are 11-21.
+static char* boxRepeat(char* ptr, const char* piece, s32 count)
+{
+    const size_t size = strlen(piece);
+
+    while(count--)
+    {
+        memcpy(ptr, piece, size);
+        ptr += size;
+    }
+
+    return ptr;
+}
+
+static char* boxRule(char* ptr, const char* left, const char* fill, const char* join, const char* right)
+{
+    ptr = boxRepeat(ptr, left, 1);
+    ptr = boxRepeat(ptr, fill, 7);
+    ptr = boxRepeat(ptr, join, 1);
+    ptr = boxRepeat(ptr, fill, 19);
+    ptr = boxRepeat(ptr, join, 1);
+    ptr = boxRepeat(ptr, fill, 7);
+    return boxRepeat(ptr, right, 1);
+}
+
 static s32 createRamTable(char* buf)
 {
     char* ptr = buf;
-    ptr += sprintf(ptr, "\n+-----------------------------------+"
-                        "\n|           96KB RAM LAYOUT         |"
-                        "\n+-------+-------------------+-------+"
-                        "\n| ADDR  | INFO              | BYTES |"
-                        "\n+-------+-------------------+-------+");
+
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╔", "═", "═", "╗");
+    ptr += sprintf(ptr, "\n║           96KB RAM LAYOUT         ║");
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╠", "═", "╦", "╣");
+    ptr += sprintf(ptr, "\n║ ADDR  ║ INFO              ║ BYTES ║");
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╠", "═", "╬", "╣");
 
     for(const RamRow *row = RamRows, *end = row + COUNT_OF(RamRows) - 1; row < end; row++)
-        ptr += sprintf(ptr, "\n| %05X | %-17s | %-5i |", row->addr, row->info, (row + 1)->addr - row->addr);
+        ptr += sprintf(ptr, "\n║ %05X ║ %-17s ║ %-5i ║", row->addr, row->info, (row + 1)->addr - row->addr);
 
-    ptr += sprintf(ptr, "\n+-------+-------------------+-------+\n");
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╚", "═", "╩", "╝");
+    *ptr++ = '\n';
+    *ptr = '\0';
 
     return (s32)(ptr - buf);
 }
@@ -3495,16 +4270,23 @@ static s32 createRamTable(char* buf)
 static s32 createVRamTable(char* buf)
 {
     char* ptr = buf;
-    ptr += sprintf(ptr, "\n+-----------------------------------+"
-                        "\n|          16KB VRAM LAYOUT         |"
-                        "\n+-------+-------------------+-------+"
-                        "\n| ADDR  | INFO              | BYTES |"
-                        "\n+-------+-------------------+-------+");
+
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╔", "═", "═", "╗");
+    ptr += sprintf(ptr, "\n║          16KB VRAM LAYOUT         ║");
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╠", "═", "╦", "╣");
+    ptr += sprintf(ptr, "\n║ ADDR  ║ INFO              ║ BYTES ║");
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╠", "═", "╬", "╣");
 
     for(const RamRow *row = VRamRows, *end = row + COUNT_OF(VRamRows) - 1; row < end; row++)
-        ptr += sprintf(ptr, "\n| %05X | %-17s | %-5i |", row->addr, row->info, (row + 1)->addr - row->addr);
+        ptr += sprintf(ptr, "\n║ %05X ║ %-17s ║ %-5i ║", row->addr, row->info, (row + 1)->addr - row->addr);
 
-    ptr += sprintf(ptr, "\n+-------+-------------------+-------+\n");
+    *ptr++ = '\n';
+    ptr = boxRule(ptr, "╚", "═", "╩", "╝");
+    *ptr++ = '\n';
+    *ptr = '\0';
 
     return (s32)(ptr - buf);
 }
@@ -3594,8 +4376,15 @@ static void printMdCell(char** ptr, const char* str)
     // lines). The escaping has to see the real text and not the token: a
     // value carrying a pipe, written after this loop, would split the row
     // and drop everything past it.
-    char* replaced = strchr(str, '$') ? replaceHelpTokens(str) : NULL;
-    const char* text = replaced ? replaced : str;
+    // The fill reference is a console topic in the source and a section link
+    // in the document.
+    char* linked = strstr(str, "$FILL_PATTERNS$")
+                       ? str_replace(str, "$FILL_PATTERNS$", "[Fill patterns](#fill-patterns)")
+                       : NULL;
+    const char* source = linked ? linked : str;
+
+    char* replaced = strchr(source, '$') ? replaceHelpTokens(source) : NULL;
+    const char* text = replaced ? replaced : source;
 
     for(const char* c = text; *c; ++c)
     {
@@ -3608,7 +4397,22 @@ static void printMdCell(char** ptr, const char* str)
     }
 
     free(replaced);
+    free(linked);
 }
+
+typedef struct
+{
+    const char* coverage;
+    const char* mask;
+} FillMask;
+
+// One list for the console topic and the document table.
+static const FillMask FillMasks[] =
+    {
+#define FILL_MASK_ROW(coverage, mask) {coverage, mask},
+        TIC_API_FILL_MASKS(FILL_MASK_ROW)
+#undef FILL_MASK_ROW
+};
 
 static void onExport_help(Console* console, const char* param, const char* name, ExportParams params)
 {
@@ -3623,7 +4427,7 @@ static void onExport_help(Console* console, const char* param, const char* name,
         ptr += sprintf(ptr, "# " TIC_NAME_FULL "\n" TIC_VERSION "\n" TIC_COPYRIGHT "\n");
 
         ptr += sprintf(ptr, "\n## Table of Contents\n\n");
-        ptr += sprintf(ptr, "- [Welcome](#welcome)\n- [Specification](#specification)\n- [Console commands](#console-commands)\n- [API functions](#api-functions)\n- [Button IDs](#button-ids)\n- [Key IDs](#key-ids)\n- [Startup options](#startup-options)\n- [Hotkeys](#hotkeys)\n- [Terms of Use](#terms-of-use)\n- [Privacy Policy](#privacy-policy)\n- [MIT License](#mit-license)\n");
+        ptr += sprintf(ptr, "- [Welcome](#welcome)\n- [Specification](#specification)\n- [Console commands](#console-commands)\n- [API functions](#api-functions)\n- [Fill patterns](#fill-patterns)\n- [Button IDs](#button-ids)\n- [Key IDs](#key-ids)\n- [Startup options](#startup-options)\n- [Hotkeys](#hotkeys)\n- [Terms of Use](#terms-of-use)\n- [Privacy Policy](#privacy-policy)\n- [MIT License](#mit-license)\n");
 
         ptr += sprintf(ptr, "\n## Welcome\n%s\n", WelcomeText);
 
@@ -3649,6 +4453,11 @@ static void onExport_help(Console* console, const char* param, const char* name,
             printMdCell(&ptr, cmd->usage ? cmd->usage : cmd->name);
             ptr += sprintf(ptr, "` |\n");
         }
+#if !defined(CAN_ADDGET_FILE)
+        // The platform-only commands are documented here even where they do not
+        // exist: the released learn.md is generated by a desktop build.
+        ptr += sprintf(ptr, "\nThe web player and the Android app also have `add <file>` to bring a file into the TIC-80 folder and `get <file>` to save one out.\n");
+#endif
 
         ptr += sprintf(ptr, "\n## API functions\n\n| Function | Description |\n|---|---|\n");
         FOR(const ApiItem*, api, Api)
@@ -3658,6 +4467,13 @@ static void onExport_help(Console* console, const char* param, const char* name,
             ptr += sprintf(ptr, "` | ");
             printMdCell(&ptr, api->help);
             ptr += sprintf(ptr, " |\n");
+        }
+
+        ptr += sprintf(ptr, "\n## Fill patterns\n\n%s\n\nOrdered-dither masks by coverage:\n\n| Coverage | Mask |\n|---|---|\n", TIC_API_FILL_HELP);
+
+        FOR(const FillMask*, row, FillMasks)
+        {
+            ptr += sprintf(ptr, "| %s | `%s` |\n", row->coverage, row->mask);
         }
 
         ptr += sprintf(ptr, "\n## Button IDs\n");
@@ -3710,7 +4526,7 @@ static void onExport_help(Console* console, const char* param, const char* name,
 
         SCOPE(free(helpReplaced))
         {
-            onFileExported(console, filename, tic_fs_save(console->fs, filename, helpReplaced, (s32)(strlen(helpReplaced)), true));
+            onFileExported(console, filename, saveWorkingFile(console, filename, helpReplaced, (s32)(strlen(helpReplaced))));
         }
     }
 }
@@ -3718,8 +4534,8 @@ static void onExport_help(Console* console, const char* param, const char* name,
 TabCompleteData newTabCompleteData(Console* console, char* incompleteWord)
 {
     TabCompleteData data = {console, .incompleteWord = incompleteWord};
-    data.options = malloc(CONSOLE_BUFFER_SCREEN);
-    data.commonPrefix = malloc(CONSOLE_BUFFER_SCREEN);
+    data.options = malloc(CONSOLE_OPTIONS_SIZE);
+    data.commonPrefix = malloc(CONSOLE_OPTIONS_SIZE);
     data.options[0] = '\0';
     data.commonPrefix[0] = '\0';
 
@@ -3788,7 +4604,7 @@ static bool printUsage(Console* console, const char* command)
 {
     FOR(const Command*, cmd, Commands)
     {
-        if(strcmp(command, cmd->name) == 0)
+        if(strcmp(command, cmd->name) == 0 || (cmd->alt && strcmp(command, cmd->alt) == 0))
         {
             consolePrint(console, "\n---=== COMMAND ===---\n", tic_color_green);
             char* helpReplaced = replaceHelpTokens(cmd->help);
@@ -3821,7 +4637,11 @@ static bool printApi(Console* console, const char* param)
             consolePrint(console, "---=== API ===---\n", tic_color_blue);
             consolePrint(console, api->def, tic_color_light_blue);
             printFront(console, "\n\n");
-            printBack(console, api->help);
+
+            char* helpReplaced = replaceHelpTokens(api->help);
+            printBack(console, helpReplaced);
+            free(helpReplaced);
+
             printLine(console);
             return true;
         }
@@ -3866,34 +4686,47 @@ static void onHelp_commands(Console* console)
 
 #undef STRBUF_SIZE
 
+static void onHelp_fill(Console* console)
+{
+    consolePrint(console, "\nFill patterns:\n", tic_color_blue);
+    printBack(console, TIC_API_FILL_HELP);
+
+    consolePrint(console, "\nOrdered-dither masks by coverage:\n", tic_color_blue);
+
+    FOR(const FillMask*, row, FillMasks)
+    {
+        char buf[32];
+        sprintf(buf, "%-7s %s\n", row->coverage, row->mask);
+        printBack(console, buf);
+    }
+
+    printLine(console);
+}
+
 static void printTable(Console* console, const char* text)
 {
 #ifndef BAREMETALPI
     printf("%s", text);
 #endif
 
-    for(const char *textPointer = text, *endText = textPointer + strlen(text); textPointer != endText;)
+    for(const char* ptr = text; *ptr;)
     {
-        char symbol = *textPointer++;
+        char symbol = 0;
+        u32 codepoint = 0;
+        const s32 length = consoleCell(ptr, &symbol, &codepoint);
+        ptr += length;
 
         scrollConsole(console);
 
-        if(symbol == '\n')
+        if(codepoint == '\n')
             nextLine(console);
         else
         {
-            u8 color = 0;
+            u8 color = CONSOLE_FRONT_TEXT_COLOR;
 
-            switch(symbol)
-            {
-                case '+':
-                case '|':
-                case '-':
-                    color = tic_color_dark_grey;
-                    break;
-                default:
-                    color = CONSOLE_FRONT_TEXT_COLOR;
-            }
+            // The collection's double-line box cells.
+            if(symbol >= 11 && symbol <= 21)
+                color = tic_color_dark_grey;
 
             setSymbol(console, symbol, color, cursorOffset(console));
 
@@ -3912,34 +4745,10 @@ static void onHelp_ram(Console* console)
     printTable(console, buf);
 }
 
-static const struct LangRuntimeVersion
-{
-    const char* script;
-    const char* version;
-} LangRuntimeVersions[] =
-    {
-        {"lua", TIC_RUNTIME_VERSION_LUA},
-        {"ruby", TIC_RUNTIME_VERSION_RUBY},
-        {"js", TIC_RUNTIME_VERSION_JS},
-        {"moon", TIC_RUNTIME_VERSION_MOON},
-        {"yue", TIC_RUNTIME_VERSION_YUE},
-        {"fennel", TIC_RUNTIME_VERSION_FENNEL},
-        {"scheme", TIC_RUNTIME_VERSION_SCHEME},
-        {"squirrel", TIC_RUNTIME_VERSION_SQUIRREL},
-        {"wren", TIC_RUNTIME_VERSION_WREN},
-        {"wasm", TIC_RUNTIME_VERSION_WASM},
-        {"janet", TIC_RUNTIME_VERSION_JANET},
-        {"python", TIC_RUNTIME_VERSION_PYTHON},
-        {"miniscript", TIC_RUNTIME_VERSION_MINISCRIPT},
-        {"forth", TIC_RUNTIME_VERSION_FORTH},
-        {"gravity", TIC_RUNTIME_VERSION_GRAVITY},
-        {NULL, NULL},
-};
-
 static const char* getLangRuntimeVersion(const tic_script* script)
 {
     if(script)
-        FOR(const struct LangRuntimeVersion*, it, LangRuntimeVersions)
+        FOREACH_VERSION(it)
     if(it->script && strcmp(script->name, it->script) == 0)
         return it->version;
 
@@ -3948,7 +4757,7 @@ static const char* getLangRuntimeVersion(const tic_script* script)
 
 static void onHelp_vram(Console* console)
 {
-    char buf[1024];
+    char buf[2048];
     createVRamTable(buf);
     printTable(console, buf);
 }
@@ -4180,23 +4989,26 @@ static CommandDesc parseCommand(const char* input)
     CommandDesc desc = {.src = strdup(input),
                         .command = strdup(input)};
 
-    // the first token is the command's own name: strtok keeps the rest
-    strtok(desc.command, " ");
+    // the first token is the command's own name: tic_strtok_r keeps the rest
+    char* save = NULL;
+    tic_strtok_r(desc.command, " ", &save);
 
     char* token;
 
-    while((token = strtok(NULL, " ")))
+    while((token = tic_strtok_r(NULL, " ", &save)))
     {
         desc.params = realloc(desc.params, ++desc.count * sizeof *desc.params);
         desc.params[desc.count - 1].key = token;
     }
 
+    char* value = NULL;
+
     for(struct Param *it = desc.params, *end = it + desc.count; it < end; it++)
     {
         if(strcmp(it->key, "=") == 0) continue;
 
-        it->key = strtok(it->key, "=");
-        it->val = strtok(NULL, "=");
+        it->key = tic_strtok_r(it->key, "=", &value);
+        it->val = tic_strtok_r(NULL, "=", &value);
     }
 
     return desc;
@@ -4237,13 +5049,23 @@ static void fillHistory(Console* console)
 {
     if(console->history.size)
     {
-        console->input.pos = 0;
-        memset(console->input.text, '\0', strlen(console->input.text));
+        const s32 offset = (s32)(console->input.text - console->text);
+        const s32 room = CONSOLE_BUFFER_SIZE - offset - 1;
 
-        const char* item = console->history.items[console->history.index];
-        strcpy(console->input.text, item);
-        memset(console->color + getInputOffset(console), CONSOLE_INPUT_COLOR, strlen(item));
-        processConsoleEnd(console);
+        // The recall at the buffer's end carries only the room left.
+        if(room > 0)
+        {
+            const char* item = console->history.items[console->history.index];
+            const s32 size = MIN((s32)strlen(item), room);
+
+            console->input.pos = 0;
+            memset(console->input.text, '\0', strlen(console->input.text));
+
+            memcpy(console->input.text, item, size);
+            console->input.text[size] = '\0';
+            memset(console->color + offset, CONSOLE_INPUT_COLOR, size);
+            processConsoleEnd(console);
+        }
     }
 }
 
@@ -4296,7 +5118,58 @@ static void processConsoleCommand(Console* console)
 
 static void error(Console* console, const char* info)
 {
-    consolePrint(console, info ? info : "unknown error", CONSOLE_ERROR_TEXT_COLOR);
+    const char* text = info ? info : "unknown error";
+    const tic_script* script = tic_get_script(console->tic);
+    const s32 line = script->errorLine ? script->errorLine(console->tic, text) : 0;
+
+    console->errors.line = line;
+
+    if(line > 0)
+    {
+        if(console->errors.count == COUNT_OF(console->errors.items))
+        {
+            memmove(console->errors.items, console->errors.items + 1,
+                    sizeof(ConsoleErrorLink) * (COUNT_OF(console->errors.items) - 1));
+            console->errors.count--;
+            console->errors.hover = -1;
+        }
+
+        const s32 index = console->errors.count++;
+
+        console->errors.items[index] = (ConsoleErrorLink){.block = CONSOLE_ERROR_UNSET, .line = line};
+        console->errors.capture.line = line;
+        console->errors.capture.index = index;
+
+        consolePrint(console, text, CONSOLE_ERROR_TEXT_COLOR);
+
+        // A scroll during the print may have dropped older links and moved
+        // this one down in the array.
+        const s32 capture = console->errors.capture.index;
+
+        if(capture >= 0)
+        {
+            ConsoleErrorLink* link = &console->errors.items[capture];
+
+            if(link->block != CONSOLE_ERROR_UNSET)
+            {
+                if(link->block < 0)
+                    link->block = 0;
+
+                link->size = cursorOffset(console) - link->block;
+
+                if(link->size <= 0)
+                    console->errors.count--;
+            }
+            else
+                console->errors.count--;
+        }
+    }
+    else
+        consolePrint(console, text, CONSOLE_ERROR_TEXT_COLOR);
+
+    console->errors.capture.line = 0;
+    console->errors.capture.index = -1;
+
     commandDone(console);
 }
 
@@ -4365,7 +5238,9 @@ static char* getSelectionText(Console* console)
     s32 size = (s32)(end - start);
     if(size)
     {
-        size += size / CONSOLE_BUFFER_WIDTH + 1;
+        // A cell is at most four UTF-8 bytes, and every row boundary crossed
+        // brings a newline.
+        size = size * 4 + (size + CONSOLE_BUFFER_WIDTH - 1) / CONSOLE_BUFFER_WIDTH + 1;
         char* clipboard = malloc(size);
         memset(clipboard, 0, size);
         char* dst = clipboard;
@@ -4378,7 +5253,21 @@ static char* getSelectionText(Console* console)
                 *dst++ = '\n';
 
             if(*ptr)
-                *dst++ = *ptr;
+            {
+                const u8 cell = (u8)*ptr;
+
+                if(cell >= 0x20 && cell < 0x7F)
+                    *dst++ = (char)cell;
+                else
+                {
+                    const u32 codepoint = cell == CONSOLE_CELL_LINE ? 0x2500 : tic_font_codepoint(cell);
+
+                    if(codepoint)
+                        dst += tic_font_utf8_encode(codepoint, dst);
+                    else
+                        *dst++ = '?';
+                }
+            }
         }
 
         return clipboard;
@@ -4391,11 +5280,69 @@ static void copyToClipboard(Console* console)
 {
     char* text = getSelectionText(console);
 
+#if !defined(__EMSCRIPTEN__)
+    // Nothing selected during the pairing: the link and the code are what the
+    // member is trying to copy.
+    if(!text && loginLinkActive(console) && console->login.url[0])
+    {
+        char pair[1024];
+
+        if(console->login.code[0])
+        {
+            snprintf(pair, sizeof pair, "%s\n%s", console->login.url, console->login.code);
+            tic_sys_clipboard_set(pair);
+            printBack(console, "\nthe link and the code are in the clipboard\n");
+        }
+        else
+        {
+            tic_sys_clipboard_set(console->login.url);
+            printBack(console, "\nthe link is in the clipboard\n");
+        }
+
+        return;
+    }
+#endif
+
     if(text)
     {
         tic_sys_clipboard_set(text);
         free(text);
         clearSelection(console);
+    }
+}
+
+// UTF-8 becomes the console's cells; controls are dropped, so a copied
+// command with a newline cannot run anything.
+static void insertUtf8Input(Console* console, const char* text)
+{
+    const s32 size = (s32)strlen(text);
+    char* cells = malloc(size + 1);
+
+    if(cells)
+    {
+        s32 n = 0;
+
+        for(s32 i = 0; i < size;)
+        {
+            u32 codepoint = 0;
+            i += tic_font_utf8_next(text + i, size - i, &codepoint);
+
+            if(codepoint < 0x20 || codepoint == 0x7F ||
+               codepoint == 0xFE0E || codepoint == 0xFE0F)
+                continue;
+
+            if(codepoint < 0x80)
+                cells[n++] = (char)codepoint;
+            else
+            {
+                const u8 slot = tic_font_slot(codepoint);
+                cells[n++] = slot == TIC_FONT_SLOT_NONE ? '?' : (char)(slot ? slot : CONSOLE_CELL_LINE);
+            }
+        }
+
+        cells[n] = 0;
+        insertInputText(console, cells);
+        free(cells);
     }
 }
 
@@ -4407,19 +5354,42 @@ static void copyFromClipboard(Console* console)
 
         if(clipboard)
         {
-            char* text = strdup(clipboard);
-
-            char* dst = text;
-            for(const char* src = clipboard; *src; src++)
-                if(isprint((u8)(*src)))
-                    *dst++ = *src;
-
-            insertInputText(console, text);
-            free(text);
-
+            insertUtf8Input(console, clipboard);
             tic_sys_clipboard_free(clipboard);
         }
     }
+}
+
+static s32 errorLinkAt(Console* console, s32 offset)
+{
+    for(s32 i = 0; i < console->errors.count; i++)
+        if(offset >= console->errors.items[i].block &&
+           offset < console->errors.items[i].block + console->errors.items[i].size)
+            return i;
+
+    return -1;
+}
+
+static s32 errorLinkOffset(Console* console, tic_point point)
+{
+    if(point.x < 0 || point.y < 0 || point.x >= TIC80_WIDTH || point.y >= TIC80_HEIGHT)
+        return -1;
+
+    return point.x / STUDIO_TEXT_WIDTH +
+           (point.y / STUDIO_TEXT_HEIGHT + console->scroll.pos) * CONSOLE_BUFFER_WIDTH;
+}
+
+// A click is a press and release in the same place; a drag across the block
+// is a selection and must not jump.
+static bool clickedWithoutDrag(const MouseState* state)
+{
+    s32 dx = state->start.x - state->end.x;
+    s32 dy = state->start.y - state->end.y;
+
+    if(dx < 0) dx = -dx;
+    if(dy < 0) dy = -dy;
+
+    return dx <= 1 && dy <= 1;
 }
 
 static void processMouse(Console* console)
@@ -4441,9 +5411,63 @@ static void processMouse(Console* console)
     }
 
     tic_rect rect = {0, 0, TIC80_WIDTH, TIC80_HEIGHT};
+    bool over = mouse_over(tic, &rect);
+    s32 pointerOffset = errorLinkOffset(console, tic_api_mouse(tic));
 
-    if(mouse_over(console->tic, &rect))
-        ui_cursor(console->tic, tic_cursor_ibeam);
+    console->errors.hover = over && !console->mouse[tic_mouse_left].down && !console->view->pointerOwned
+                                ? errorLinkAt(console, pointerOffset)
+                                : -1;
+
+    bool loginHover = false;
+#if !defined(__EMSCRIPTEN__)
+    loginHover = over && !console->mouse[tic_mouse_left].down && !console->view->pointerOwned &&
+                 loginLinkActive(console) &&
+                 ((CAN_OPEN_URL &&
+                   pointerOffset >= console->login.urlBlock &&
+                   pointerOffset < console->login.urlBlock + console->login.urlSize) ||
+                  (pointerOffset >= console->login.codeBlock &&
+                   pointerOffset < console->login.codeBlock + console->login.codeSize));
+#endif
+
+    if(console->errors.hover >= 0 || loginHover)
+        ui_cursor(tic, tic_cursor_hand);
+    else if(over)
+        ui_cursor(tic, tic_cursor_ibeam);
+
+    if(over && !console->view->pointerOwned &&
+       console->ask.kind == CONSOLE_ASK_NONE && !console->waiting)
+    {
+        MouseState* left = &console->mouse[tic_mouse_left];
+
+        if(mouse_click(left, &rect) && clickedWithoutDrag(left))
+        {
+            s32 start = errorLinkOffset(console, left->start);
+            s32 end = errorLinkOffset(console, left->end);
+            s32 index = errorLinkAt(console, start);
+
+            if(index >= 0 && errorLinkAt(console, end) == index)
+            {
+                clearSelection(console);
+                console->ask = (ConsoleAsk){.kind = CONSOLE_ASK_CODE, .line = console->errors.items[index].line};
+                console->onAnswer = NULL;
+            }
+#if !defined(__EMSCRIPTEN__)
+            else if(loginLinkActive(console))
+            {
+                if(CAN_OPEN_URL &&
+                   start >= console->login.urlBlock &&
+                   start < console->login.urlBlock + console->login.urlSize)
+                    tic_sys_open_url(console->login.url);
+                else if(start >= console->login.codeBlock &&
+                        start < console->login.codeBlock + console->login.codeSize)
+                {
+                    tic_sys_clipboard_set(console->login.code);
+                    printBack(console, "\nthe code is in the clipboard\n");
+                }
+            }
+#endif
+        }
+    }
 
 #if defined(__TIC_ANDROID__)
 
@@ -4489,7 +5513,7 @@ static void processMouse(Console* console)
 
         if(text)
         {
-            insertInputText(console, text);
+            insertUtf8Input(console, text);
             tic_sys_clipboard_set(text);
             free(text);
         }
@@ -4714,6 +5738,28 @@ static void tick(Console* console)
 {
     tic_mem* tic = console->tic;
 
+#if !defined(__EMSCRIPTEN__)
+    if(console->account)
+    {
+        // The pairing polls at the server's interval; the tick is the clock.
+        tic_account_update(console->account, 1000 / TIC80_FRAMERATE);
+
+        if(tic_account_login_active(console->account) &&
+           keyboard_pressed_once(console->tic, tic_key_escape))
+        {
+            tic_account_cancel_login(console->account);
+            printBack(console, "\npairing cancelled\n");
+            printLine(console);
+
+            if(console->loginPending)
+            {
+                console->loginPending = false;
+                commandDone(console);
+            }
+        }
+    }
+#endif
+
     processMouse(console);
     processKeyboard(console);
 #if defined(BUILD_SURF)
@@ -4772,8 +5818,9 @@ static void tick(Console* console)
 
         // One ask at a time: what the console asked the host for — the demo
         // cart's name, say — is served, and answered, before the next command
-        // starts, or the first ask of a frame would be lost to the second.
-        bool ready = console->ask.kind == CONSOLE_ASK_NONE;
+        // starts, or the first ask of a frame would be lost to the second. A
+        // filesystem operation holds the next command the same way.
+        bool ready = console->ask.kind == CONSOLE_ASK_NONE && !console->waiting && !console->fsPending && !commandPending(console);
 
         if(console->active && ready)
         {
@@ -4785,12 +5832,11 @@ static void tick(Console* console)
 
                 processCommand(console, command);
 
-                // A command that asked the host for its effect counts as run
-                // when that has happened, not when it asked: `run` hands the
+                // A command that asked the host or the filesystem for its
+                // effect counts as run when that has answered: `run` hands the
                 // whole of it over, and runGame reads this count on the spot
-                // for the rewind --keepcmd does. A command that asked for
-                // nothing is done here.
-                if(console->ask.kind == CONSOLE_ASK_NONE)
+                // for the rewind --keepcmd does.
+                if(console->ask.kind == CONSOLE_ASK_NONE && !console->waiting && !console->fsPending && !commandPending(console))
                     console->commands.current++;
                 else
                     console->counting = true;
@@ -4825,6 +5871,9 @@ Console* console_create(const ConsoleDeps* deps)
     console->view = deps->view;
     console->fs = deps->fs;
     console->net = deps->net;
+#if !defined(__EMSCRIPTEN__)
+    console->account = deps->account;
+#endif
     console->config = deps->config;
     console->mouse = deps->mouse;
     console->args.cmd = deps->args.cmd;
@@ -4837,6 +5886,8 @@ Console* console_create(const ConsoleDeps* deps)
     console->input.text = console->text;
     console->active = !console->boot;
     console->progressLine = -1;
+    console->errors.hover = -1;
+    console->errors.capture.index = -1;
 
     // parse --cmd param
     {
@@ -4939,9 +5990,27 @@ void console_done(Console* console)
     commandDone(console);
 }
 
+// Enters the console: a path a browser left behind gets a fresh prompt.
+void console_refresh(Console* console)
+{
+    if(console->args.cli || console->fsPending || console->counting)
+        return;
+
+    char dir[TICNAME_MAX];
+    tic_fs_dir(console->fs, dir);
+
+    if(strcmp(dir, console->promptDir) != 0)
+        commandDoneLine(console, true);
+}
+
 bool console_active(const Console* console)
 {
     return console->active;
+}
+
+bool console_failed(const Console* console)
+{
+    return console->failed;
 }
 
 bool console_replay(Console* console)
@@ -5004,6 +6073,20 @@ void console_trace(Console* console, const char* text, u8 color)
 void console_error(Console* console, const char* info)
 {
     error(console, info);
+}
+
+s32 console_error_line(const Console* console)
+{
+    return console->errors.line;
+}
+
+void console_clear_errors(Console* console)
+{
+    console->errors.count = 0;
+    console->errors.hover = -1;
+    console->errors.line = 0;
+    console->errors.capture.line = 0;
+    console->errors.capture.index = -1;
 }
 
 void console_tick(Console* console)

@@ -38,6 +38,43 @@ extern s32 tic_tool_sfx_pos(s32 speed, s32 ticks);
 extern u32 tic_rgba(const tic_rgb* c);
 extern s32 tic_modulo(s32 x, s32 m);
 
+char* tic_tool_utf8_latin1(const char* text)
+{
+    if(!text)
+        return NULL;
+
+    const s32 size = (s32)strlen(text);
+    char* out = malloc(size + 1);
+
+    if(!out)
+        return NULL;
+
+    s32 n = 0;
+
+    for(s32 i = 0; i < size;)
+    {
+        const u8 lead = (u8)text[i];
+
+        if(lead >= 0xC2 && lead <= 0xC3 && i + 1 < size &&
+           ((u8)text[i + 1] & 0xC0) == 0x80)
+        {
+            const u32 codepoint = ((lead & 0x1F) << 6) | ((u8)text[i + 1] & 0x3F);
+
+            if(codepoint >= 0x80 && codepoint <= 0xFF)
+            {
+                out[n++] = (char)codepoint;
+                i += 2;
+                continue;
+            }
+        }
+
+        out[n++] = text[i++];
+    }
+
+    out[n] = 0;
+    return out;
+}
+
 static u32 getPatternData(const tic_track* track, s32 frame)
 {
     u32 patternData = 0;
@@ -132,7 +169,10 @@ tic_blitpal tic_tool_palette_blit(const tic_palette* srcpal, tic80_pixel_color_f
 
 bool tic_tool_has_ext(const char* name, const char* ext)
 {
-    return strcmp(name + strlen(name) - strlen(ext), ext) == 0;
+    const size_t len = strlen(name);
+    const size_t extLen = strlen(ext);
+
+    return len >= extLen && strcmp(name + len - extLen, ext) == 0;
 }
 
 const char* tic_tool_cart_name(const char* name)
@@ -141,10 +181,7 @@ const char* tic_tool_cart_name(const char* name)
 
     strcpy(path, name);
 
-    size_t ps = strlen(path);
-    size_t es = STRLEN(CART_EXT);
-
-    if(!(ps > es && strstr(path, CART_EXT) + es == path + ps))
+    if(!tic_tool_has_ext(path, CART_EXT))
         strcat(path, CART_EXT);
 
     return path;

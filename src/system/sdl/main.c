@@ -46,6 +46,10 @@ extern void gotoMenu(Studio* studio);
 #include <SDL.h>
 #endif
 
+#if defined(__TIC_ANDROID__)
+#include <jni.h>
+#endif
+
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
 #endif
@@ -157,6 +161,9 @@ static struct
     {
         bool state[tic_keys_count];
         bool pressed[tic_keys_count];
+        // Every key down this tick: the RAM buffer carries four, the gamepad
+        // mapping asks for any of them.
+        bool full[tic_keys_count];
         char text;
 
 #if defined(TOUCH_INPUT_SUPPORT)
@@ -215,21 +222,6 @@ static struct
 }
 #endif
 ;
-
-#if defined(__RPI__)
-
-// !TODO: update SDL to 2.0.14 on RPI docker to support these functions
-SDL_bool SDL_GameControllerHasAxis(SDL_GameController* gamecontroller, SDL_GameControllerAxis axis)
-{
-    return SDL_TRUE;
-}
-
-SDL_bool SDL_GameControllerHasButton(SDL_GameController* gamecontroller, SDL_GameControllerButton button)
-{
-    return SDL_TRUE;
-}
-
-#endif
 
 static void destoryTexture(Texture texture)
 {
@@ -756,19 +748,29 @@ static void processKeyboard()
             platform.keyboard.state[tic_key_ctrl] = false;
     }
 
-    for(s32 i = 0, c = 0; i < COUNT_OF(platform.keyboard.state) && c < TIC80_KEY_BUFFER; i++)
-        if(platform.keyboard.state[i]
-           // Some programmable keyboards will send key down and up events immediately.
-           // If the key was pressed and released in the same frame, report it as
-           // down for this frame so that it isn't missed. Lying about the key being
-           // currently down is the only way to communicate a key press without
-           // adding keyboard events to tic80_input.
-           || platform.keyboard.pressed[i]
+    for(s32 i = 0, c = 0; i < COUNT_OF(platform.keyboard.state); i++)
+    {
+        bool down = platform.keyboard.state[i]
+                    // Some programmable keyboards will send key down and up events immediately.
+                    // If the key was pressed and released in the same frame, report it as
+                    // down for this frame so that it isn't missed. Lying about the key being
+                    // currently down is the only way to communicate a key press without
+                    // adding keyboard events to tic80_input.
+                    || platform.keyboard.pressed[i];
+
 #if defined(TOUCH_INPUT_SUPPORT)
-           || platform.keyboard.touch.state[i]
+        if(platform.keyboard.touch.state[i])
+            down = true;
 #endif
-        )
+
+        platform.keyboard.full[i] = down;
+
+        if(down && c < TIC80_KEY_BUFFER)
             input->keyboard.keys[c++] = (tic_key)(i);
+    }
+
+    // The mapping reads the whole state; the buffer keeps its four keys.
+    studio_keyboard_state(platform.studio, platform.keyboard.full);
 
 #if defined(TOUCH_INPUT_SUPPORT)
     if(platform.keyboard.touch.state[tic_key_board])
@@ -1584,6 +1586,19 @@ static const char* getAppFolder()
     return appFolder;
 }
 
+#if defined(__TIC_ANDROID__)
+void* tic_sys_java_vm(void)
+{
+    JNIEnv* env = SDL_AndroidGetJNIEnv();
+    JavaVM* vm = NULL;
+
+    if(env)
+        (*env)->GetJavaVM(env, &vm);
+
+    return vm;
+}
+#endif
+
 void tic_sys_clipboard_set(const char* text)
 {
     SDL_SetClipboardText(text);
@@ -2317,12 +2332,16 @@ static s32 start(s32 argc, char** argv, const char* folder)
 
     platform.studio = studio_create(argc, argv, TIC80_SAMPLERATE, SCREEN_FORMAT, folder, determineMaximumScale(), detect_keyboard_layout());
 
+    int status = 0;
+
     SCOPE(studio_delete(platform.studio))
     {
         if(studio_config(platform.studio)->cli)
         {
             while(!studio_alive(platform.studio))
                 studio_tick(platform.studio, platform.input);
+
+            status = studio_failed(platform.studio) ? 1 : 0;
         }
         else
         {
@@ -2414,7 +2433,7 @@ static s32 start(s32 argc, char** argv, const char* folder)
         }
     }
 
-    return 0;
+    return status;
 }
 
 #if defined(__EMSCRIPTEN__)
@@ -2533,14 +2552,3 @@ s32 main(s32 argc, char** argv)
 
 #endif
 }
-
-// workaround to build app on Raspbian
-#if defined(__RPI__)
-
-#include <fcntl.h>
-int fcntl64(int fd, int cmd, ...)
-{
-    return fcntl(fd, cmd);
-}
-
-#endif
